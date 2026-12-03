@@ -1,7 +1,10 @@
 {
   "project": "nextyche",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "model": "nextyche",
   "api_url": "http://localhost:11434/api/chat",
-  "stream": true
+  "stream": true,
+  "memory_file": "memory.json",
+  "history_file": "history.json",
+  "max_history_messages": 30
 }
