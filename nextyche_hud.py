@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import threading
 import tkinter as tk
 from tkinter import scrolledtext
@@ -16,6 +17,14 @@ try:
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
+
+try:
+    from pygments import lex
+    from pygments.lexers import get_lexer_by_name, guess_lexer, TextLexer
+    from pygments.token import Token
+    HAS_PYGMENTS = True
+except ImportError:
+    HAS_PYGMENTS = False
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -69,13 +78,28 @@ def read_workspace_file(filepath, max_chars):
     return text, truncated
 
 
+def extract_code_blocks(markdown_text):
+    pattern = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.DOTALL)
+    matches = pattern.findall(markdown_text)
+    if not matches:
+        return "", ""
+    lang = next((m[0].strip() for m in matches if m[0].strip()), "")
+    if len(matches) == 1:
+        return lang, matches[0][1].rstrip()
+    parts = []
+    for idx, (m_lang, m_code) in enumerate(matches, start=1):
+        header = f"# --- Block {idx}" + (f" ({m_lang})" if m_lang else "") + " ---"
+        parts.append(f"{header}\n{m_code.rstrip()}")
+    return lang, "\n\n".join(parts)
+
+
 class NextycheHUD:
     def __init__(self, root):
         self.root = root
         self.cfg = load_json("config.json", {})
         self.brand = self.cfg.get("brand", "nextfield")
         self.project = self.cfg.get("project", "nextyche")
-        self.version = self.cfg.get("version", "0.4.0")
+        self.version = self.cfg.get("version", "0.5.0")
         self.logo_file = self.cfg.get("logo_file", "Logo_N.png")
         self.api_url = self.cfg.get("api_url", "http://localhost:11434/api/chat")
         self.model = self.cfg.get("model", "nextyche")
@@ -93,19 +117,24 @@ class NextycheHUD:
         self.remember_mode = False
         self.is_generating = False
         self.logo_img = None
+        self.current_reply_buffer = ""
 
+        # Dark Tech / VS-Code Farbpalette
         self.bg_main = "#0f141a"
         self.bg_panel = "#161d26"
+        self.bg_code = "#0b0f14"
+        self.bg_gutter = "#111720"
         self.bg_input = "#1c2530"
         self.fg_text = "#e6edf3"
         self.fg_muted = "#8b949e"
         self.accent = "#00d4ff"
         self.accent_warn = "#f59e0b"
+        self.accent_green = "#10b981"
         self.danger = "#ef4444"
 
         self.root.title(f"{self.brand} | {self.project} v{self.version}")
-        self.root.geometry("920x680")
-        self.root.minsize(720, 520)
+        self.root.geometry("1340x780")
+        self.root.minsize(960, 580)
         self.root.configure(bg=self.bg_main)
 
         self._load_logo()
@@ -133,6 +162,7 @@ class NextycheHUD:
             self.logo_img = None
 
     def _build_ui(self):
+        # Header
         header = tk.Frame(self.root, bg=self.bg_panel, padx=14, pady=10)
         header.pack(fill=tk.X)
 
@@ -140,11 +170,7 @@ class NextycheHUD:
         brand_frame.pack(side=tk.LEFT)
 
         if self.logo_img is not None:
-            tk.Label(
-                brand_frame,
-                image=self.logo_img,
-                bg=self.bg_panel,
-            ).pack(side=tk.LEFT, padx=(0, 8))
+            tk.Label(brand_frame, image=self.logo_img, bg=self.bg_panel).pack(side=tk.LEFT, padx=(0, 8))
 
         tk.Label(
             brand_frame,
@@ -180,13 +206,14 @@ class NextycheHUD:
         self.status_label.pack(side=tk.RIGHT)
         self._update_status()
 
+        # Haupt-Toolbar
         toolbar = tk.Frame(self.root, bg=self.bg_main, padx=14, pady=8)
         toolbar.pack(fill=tk.X)
 
         btn_style = {
-            "font": ("DejaVu Sans", 10, "bold"),
+            "font": ("DejaVu Sans", 9, "bold"),
             "relief": tk.FLAT,
-            "padx": 12,
+            "padx": 11,
             "pady": 6,
             "cursor": "hand2",
             "bd": 0,
@@ -202,7 +229,7 @@ class NextycheHUD:
             command=self.toggle_remember_mode,
             **btn_style,
         )
-        self.btn_remember.pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_remember.pack(side=tk.LEFT, padx=(0, 6))
 
         self.btn_memories = tk.Button(
             toolbar,
@@ -214,7 +241,7 @@ class NextycheHUD:
             command=self.open_memories_window,
             **btn_style,
         )
-        self.btn_memories.pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_memories.pack(side=tk.LEFT, padx=(0, 6))
 
         self.btn_files = tk.Button(
             toolbar,
@@ -226,7 +253,19 @@ class NextycheHUD:
             command=self.open_files_window,
             **btn_style,
         )
-        self.btn_files.pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_files.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.btn_copy_chat = tk.Button(
+            toolbar,
+            text="Chat kopieren",
+            bg=self.bg_panel,
+            fg=self.fg_text,
+            activebackground=self.accent_green,
+            activeforeground="#000000",
+            command=self.copy_all_chat,
+            **btn_style,
+        )
+        self.btn_copy_chat.pack(side=tk.LEFT, padx=(0, 6))
 
         self.btn_reset = tk.Button(
             toolbar,
@@ -238,7 +277,7 @@ class NextycheHUD:
             command=self.reset_history,
             **btn_style,
         )
-        self.btn_reset.pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_reset.pack(side=tk.LEFT, padx=(0, 6))
 
         self.btn_exit = tk.Button(
             toolbar,
@@ -252,11 +291,23 @@ class NextycheHUD:
         )
         self.btn_exit.pack(side=tk.RIGHT)
 
-        chat_frame = tk.Frame(self.root, bg=self.bg_main, padx=14, pady=4)
-        chat_frame.pack(fill=tk.BOTH, expand=True)
+        # Split-Screen Bereich (Links: Chat | Rechts: Code-Studio)
+        paned = tk.PanedWindow(
+            self.root,
+            orient=tk.HORIZONTAL,
+            bg="#24303e",
+            sashwidth=5,
+            sashrelief=tk.FLAT,
+            bd=0,
+        )
+        paned.pack(fill=tk.BOTH, expand=True, padx=14, pady=(2, 4))
+
+        # --- LINKE SEITE: CHAT ---
+        left_pane = tk.Frame(paned, bg=self.bg_main)
+        paned.add(left_pane, minsize=440, width=720)
 
         self.chat_box = scrolledtext.ScrolledText(
-            chat_frame,
+            left_pane,
             wrap=tk.WORD,
             font=("DejaVu Sans", 11),
             bg=self.bg_panel,
@@ -271,9 +322,139 @@ class NextycheHUD:
 
         self.chat_box.tag_config("user_label", foreground="#38bdf8", font=("DejaVu Sans", 10, "bold"))
         self.chat_box.tag_config("ai_label", foreground="#34d399", font=("DejaVu Sans", 10, "bold"))
-        self.chat_box.tag_config("sys_msg", foreground="#fbbf24", font=("DejaVu Sans", 10, "italic"))
+        self.chat_box.tag_config("sys_msg", foreground="#fbbf24", font=("DejaVu Sans", 9, "italic"))
         self.chat_box.tag_config("body", foreground=self.fg_text, font=("DejaVu Sans", 11))
 
+        # --- RECHTE SEITE: CODE-PANEL ---
+        right_pane = tk.Frame(paned, bg=self.bg_code)
+        paned.add(right_pane, minsize=380, width=580)
+
+        code_header = tk.Frame(right_pane, bg="#121821", padx=10, pady=6)
+        code_header.pack(fill=tk.X)
+
+        tk.Label(
+            code_header,
+            text="CODE-STUDIO",
+            font=("DejaVu Sans Mono", 9, "bold"),
+            fg=self.accent,
+            bg="#121821",
+        ).pack(side=tk.LEFT)
+
+        self.code_lang_var = tk.StringVar(value="auto")
+        lang_menu = tk.OptionMenu(
+            code_header,
+            self.code_lang_var,
+            "auto", "python", "bash", "json", "html", "css", "javascript", "sql", "c", "cpp",
+            command=lambda _: self._highlight_code(),
+        )
+        lang_menu.config(
+            font=("DejaVu Sans Mono", 8),
+            bg=self.bg_panel,
+            fg=self.fg_text,
+            activebackground=self.accent,
+            activeforeground="#000000",
+            relief=tk.FLAT,
+            highlightthickness=0,
+            bd=0,
+            padx=6,
+            pady=2,
+        )
+        lang_menu["menu"].config(bg=self.bg_panel, fg=self.fg_text)
+        lang_menu.pack(side=tk.LEFT, padx=(10, 0))
+
+        small_btn = {
+            "font": ("DejaVu Sans", 8, "bold"),
+            "relief": tk.FLAT,
+            "padx": 8,
+            "pady": 3,
+            "cursor": "hand2",
+            "bd": 0,
+        }
+
+        tk.Button(
+            code_header,
+            text="Leeren",
+            bg=self.bg_panel,
+            fg=self.fg_muted,
+            activebackground="#334155",
+            activeforeground=self.fg_text,
+            command=self.clear_code_panel,
+            **small_btn,
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        self.btn_copy_code = tk.Button(
+            code_header,
+            text="Code kopieren",
+            bg=self.accent,
+            fg="#000000",
+            activebackground="#38bdf8",
+            activeforeground="#000000",
+            command=self.copy_code_panel,
+            **small_btn,
+        )
+        self.btn_copy_code.pack(side=tk.RIGHT, padx=(4, 0))
+
+        tk.Button(
+            code_header,
+            text="Einfügen",
+            bg=self.bg_panel,
+            fg=self.fg_text,
+            activebackground="#334155",
+            activeforeground=self.fg_text,
+            command=self.paste_into_code_panel,
+            **small_btn,
+        ).pack(side=tk.RIGHT)
+
+        # Editor-Container mit Zeilennummern + horizontalem/vertikalem Scrollbar
+        editor_body = tk.Frame(right_pane, bg=self.bg_code)
+        editor_body.pack(fill=tk.BOTH, expand=True)
+
+        self.line_numbers = tk.Text(
+            editor_body,
+            width=4,
+            padx=6,
+            pady=10,
+            takefocus=0,
+            border=0,
+            background=self.bg_gutter,
+            foreground="#4b5563",
+            font=("DejaVu Sans Mono", 10),
+            state=tk.DISABLED,
+            wrap=tk.NONE,
+        )
+        self.line_numbers.pack(side=tk.LEFT, fill=tk.Y)
+
+        code_vscroll = tk.Scrollbar(editor_body, orient=tk.VERTICAL)
+        code_vscroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        code_hscroll = tk.Scrollbar(right_pane, orient=tk.HORIZONTAL)
+        code_hscroll.pack(fill=tk.X)
+
+        self.code_box = tk.Text(
+            editor_body,
+            wrap=tk.NONE,
+            font=("DejaVu Sans Mono", 10),
+            bg=self.bg_code,
+            fg="#d4d4d4",
+            insertbackground="#ffffff",
+            selectbackground="#264f78",
+            relief=tk.FLAT,
+            padx=10,
+            pady=10,
+            undo=True,
+            yscrollcommand=self._on_code_yscroll,
+            xscrollcommand=code_hscroll.set,
+        )
+        self.code_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        code_vscroll.config(command=self._on_scrollbar_y)
+        code_hscroll.config(command=self.code_box.xview)
+
+        self._setup_syntax_tags()
+        self.code_box.bind("<KeyRelease>", self._on_code_modified)
+        self.code_box.bind("<<Paste>>", lambda _: self.root.after(10, self._on_code_modified))
+        self._update_line_numbers()
+
+        # Modus-Hinweis über Eingabefeld
         self.mode_banner = tk.Label(
             self.root,
             text="",
@@ -285,7 +466,8 @@ class NextycheHUD:
         )
         self.mode_banner.pack(fill=tk.X)
 
-        input_frame = tk.Frame(self.root, bg=self.bg_main, padx=14, pady=12)
+        # Eingabebereich unten
+        input_frame = tk.Frame(self.root, bg=self.bg_main, padx=14, pady=10)
         input_frame.pack(fill=tk.X)
 
         self.input_entry = tk.Entry(
@@ -297,9 +479,25 @@ class NextycheHUD:
             relief=tk.FLAT,
             bd=8,
         )
-        self.input_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        self.input_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
         self.input_entry.bind("<Return>", self.on_send)
         self.input_entry.focus_set()
+
+        self.btn_send_with_code = tk.Button(
+            input_frame,
+            text="Mit Code senden",
+            font=("DejaVu Sans", 9, "bold"),
+            bg="#1e293b",
+            fg=self.accent,
+            activebackground="#334155",
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=9,
+            cursor="hand2",
+            command=self.on_send_with_code,
+        )
+        self.btn_send_with_code.pack(side=tk.RIGHT, padx=(0, 8))
 
         self.btn_send = tk.Button(
             input_frame,
@@ -317,6 +515,140 @@ class NextycheHUD:
         )
         self.btn_send.pack(side=tk.RIGHT)
 
+    def _setup_syntax_tags(self):
+        # VS-Code Dark+ inspirierte Farben
+        self.code_box.tag_config("tok_keyword", foreground="#c586c0")
+        self.code_box.tag_config("tok_name_func", foreground="#dcdcaa")
+        self.code_box.tag_config("tok_name_class", foreground="#4ec9b0")
+        self.code_box.tag_config("tok_name_builtin", foreground="#4fc1ff")
+        self.code_box.tag_config("tok_string", foreground="#ce9178")
+        self.code_box.tag_config("tok_number", foreground="#b5cea8")
+        self.code_box.tag_config("tok_comment", foreground="#6a9955", font=("DejaVu Sans Mono", 10, "italic"))
+        self.code_box.tag_config("tok_operator", foreground="#d4d4d4")
+        self.code_box.tag_config("tok_decorator", foreground="#dcdcaa")
+
+    def _on_code_yscroll(self, *args):
+        self.line_numbers.yview_moveto(args[0])
+
+    def _on_scrollbar_y(self, *args):
+        self.code_box.yview(*args)
+        self.line_numbers.yview(*args)
+
+    def _update_line_numbers(self):
+        line_count = int(self.code_box.index("end-1c").split(".")[0])
+        numbers = "\n".join(str(i) for i in range(1, line_count + 1))
+        self.line_numbers.config(state=tk.NORMAL)
+        self.line_numbers.delete("1.0", tk.END)
+        self.line_numbers.insert("1.0", numbers)
+        self.line_numbers.config(state=tk.DISABLED)
+
+    def _on_code_modified(self, _event=None):
+        self._update_line_numbers()
+        self._highlight_code()
+
+    def _highlight_code(self):
+        code_text = self.code_box.get("1.0", "end-1c")
+        for tag in (
+            "tok_keyword", "tok_name_func", "tok_name_class", "tok_name_builtin",
+            "tok_string", "tok_number", "tok_comment", "tok_operator", "tok_decorator"
+        ):
+            self.code_box.tag_remove(tag, "1.0", tk.END)
+
+        if not HAS_PYGMENTS or not code_text.strip():
+            return
+
+        lang = self.code_lang_var.get()
+        try:
+            if lang and lang != "auto":
+                lexer = get_lexer_by_name(lang, stripnl=False)
+            else:
+                lexer = guess_lexer(code_text)
+        except Exception:
+            lexer = TextLexer()
+
+        idx = 0
+        for ttype, value in lex(code_text, lexer):
+            length = len(value)
+            if length == 0:
+                continue
+            start_pos = f"1.0+{idx}c"
+            end_pos = f"1.0+{idx + length}c"
+            idx += length
+
+            tag = None
+            if ttype in Token.Keyword or ttype in Token.Keyword.Namespace:
+                tag = "tok_keyword"
+            elif ttype in Token.Name.Function:
+                tag = "tok_name_func"
+            elif ttype in Token.Name.Class:
+                tag = "tok_name_class"
+            elif ttype in Token.Name.Builtin:
+                tag = "tok_name_builtin"
+            elif ttype in Token.Name.Decorator:
+                tag = "tok_decorator"
+            elif ttype in Token.Literal.String:
+                tag = "tok_string"
+            elif ttype in Token.Literal.Number:
+                tag = "tok_number"
+            elif ttype in Token.Comment:
+                tag = "tok_comment"
+
+            if tag:
+                self.code_box.tag_add(tag, start_pos, end_pos)
+
+    def set_code_panel(self, code_text, lang=""):
+        if lang:
+            lang_clean = lang.lower()
+            if lang_clean == "py":
+                lang_clean = "python"
+            elif lang_clean == "sh":
+                lang_clean = "bash"
+            elif lang_clean == "js":
+                lang_clean = "javascript"
+            if lang_clean in ("python", "bash", "json", "html", "css", "javascript", "sql", "c", "cpp"):
+                self.code_lang_var.set(lang_clean)
+            else:
+                self.code_lang_var.set("auto")
+        else:
+            self.code_lang_var.set("auto")
+
+        self.code_box.delete("1.0", tk.END)
+        self.code_box.insert("1.0", code_text)
+        self._update_line_numbers()
+        self._highlight_code()
+
+    def clear_code_panel(self):
+        self.code_box.delete("1.0", tk.END)
+        self.code_lang_var.set("auto")
+        self._update_line_numbers()
+
+    def paste_into_code_panel(self):
+        try:
+            clip = self.root.clipboard_get()
+            self.code_box.delete("1.0", tk.END)
+            self.code_box.insert("1.0", clip)
+            self._on_code_modified()
+        except tk.TclError:
+            pass
+
+    def copy_code_panel(self):
+        text = self.code_box.get("1.0", "end-1c")
+        if not text.strip():
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.btn_copy_code.config(text="Kopiert!", bg=self.accent_green)
+        self.root.after(1400, lambda: self.btn_copy_code.config(text="Code kopieren", bg=self.accent))
+
+    def copy_all_chat(self):
+        text = self.chat_box.get("1.0", "end-1c").strip()
+        if not text:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.btn_copy_chat.config(text="Chat kopiert!", bg=self.accent_green, fg="#000000")
+        self.root.after(1400, lambda: self.btn_copy_chat.config(text="Chat kopieren", bg=self.bg_panel, fg=self.fg_text))
+
     def _update_status(self):
         self.status_label.config(
             text=f"Modell: {self.model}  |  Fakten: {len(self.memories)}  |  Verlauf: {len(self.history)}  |  Ordner: ./{self.workspace_dir}/"
@@ -331,10 +663,11 @@ class NextycheHUD:
     def _render_initial_history(self):
         if not self.history:
             self._append_text(
-                f"System: {self.brand} | {self.project} v{self.version} bereit. Nutze die Buttons oben oder schreibe direkt unten.\n\n",
+                f"System: {self.brand} | {self.project} v{self.version} Split-Screen bereit.\n\n",
                 "sys_msg",
             )
             return
+        last_code = ("", "")
         for msg in self.history[-self.max_hist:]:
             role = msg.get("role")
             content = msg.get("content", "")
@@ -345,6 +678,11 @@ class NextycheHUD:
             elif role == "assistant":
                 self._append_text(f"{self.project}:\n", "ai_label")
                 self._append_text(f"{content}\n\n", "body")
+                extracted = extract_code_blocks(content)
+                if extracted[1]:
+                    last_code = extracted
+        if last_code[1]:
+            self.set_code_panel(last_code[1], last_code[0])
 
     def toggle_remember_mode(self):
         self.remember_mode = not self.remember_mode
@@ -535,6 +873,10 @@ class NextycheHUD:
         trunc_note = f" (gekürzt auf {self.max_file_chars} Zeichen)" if truncated else ""
         self._append_text(f"System: Datei '{filename}' geladen ({len(content)} Zeichen{trunc_note}).\n\n", "sys_msg")
 
+        ext = os.path.splitext(filename)[1].lower().lstrip(".")
+        if ext in ("py", "sh", "json", "html", "css", "js", "sql", "c", "cpp", "txt", "md"):
+            self.set_code_panel(content, ext)
+
         prompt_text = (
             f"Ich habe dir die Datei '{filename}' aus meinem freigegebenen Ordner in den Kontext geladen:\n\n"
             f"```\n{content}\n```\n\n"
@@ -577,6 +919,26 @@ class NextycheHUD:
 
         self._send_prompt(text, show_in_chat=True)
 
+    def on_send_with_code(self):
+        if self.is_generating:
+            return
+        code_text = self.code_box.get("1.0", "end-1c").strip()
+        if not code_text:
+            self._append_text("System: Im Code-Studio rechts steht aktuell kein Code zum Senden.\n\n", "sys_msg")
+            return
+
+        question = self.input_entry.get().strip()
+        self.input_entry.delete(0, tk.END)
+        lang = self.code_lang_var.get()
+        lang_tag = "" if lang == "auto" else lang
+
+        if question:
+            combined = f"{question}\n\n```{lang_tag}\n{code_text}\n```"
+        else:
+            combined = f"Bitte analysiere und erkläre folgenden Code:\n\n```{lang_tag}\n{code_text}\n```"
+
+        self._send_prompt(combined, show_in_chat=True)
+
     def _build_payload_messages(self):
         payload_msgs = []
         if self.memories:
@@ -590,6 +952,8 @@ class NextycheHUD:
     def _send_prompt(self, prompt_text, show_in_chat=True):
         self.is_generating = True
         self.btn_send.config(state=tk.DISABLED)
+        self.btn_send_with_code.config(state=tk.DISABLED)
+        self.current_reply_buffer = ""
 
         if show_in_chat:
             self._append_text("Du:\n", "user_label")
@@ -626,23 +990,28 @@ class NextycheHUD:
 
             self.history.append({"role": "assistant", "content": full_reply})
             save_json(self.hist_file, self.history)
-            self.root.after(0, self._finish_generation, True)
+            self.root.after(0, self._finish_generation, True, full_reply)
 
         except requests.exceptions.ConnectionError:
             self.history.pop()
             save_json(self.hist_file, self.history)
             self.root.after(0, self._append_text, "\n[Fehler: Ollama läuft nicht auf localhost:11434]", "sys_msg")
-            self.root.after(0, self._finish_generation, False)
+            self.root.after(0, self._finish_generation, False, "")
         except Exception as e:
             self.history.pop()
             save_json(self.hist_file, self.history)
             self.root.after(0, self._append_text, f"\n[Fehler: {e}]", "sys_msg")
-            self.root.after(0, self._finish_generation, False)
+            self.root.after(0, self._finish_generation, False, "")
 
-    def _finish_generation(self, _success):
+    def _finish_generation(self, success, full_reply):
         self._append_text("\n\n", "body")
+        if success and full_reply:
+            lang, extracted_code = extract_code_blocks(full_reply)
+            if extracted_code:
+                self.set_code_panel(extracted_code, lang)
         self.is_generating = False
         self.btn_send.config(state=tk.NORMAL)
+        self.btn_send_with_code.config(state=tk.NORMAL)
         self._update_status()
         self.input_entry.focus_set()
 
