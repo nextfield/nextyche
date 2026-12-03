@@ -1,0 +1,7 @@
+{
+  "project": "nextyche",
+  "version": "0.1.0",
+  "model": "nextyche",
+  "api_url": "http://localhost:11434/api/chat",
+  "stream": true
+}
