@@ -1,21 +1,18 @@
-# nextyche (v0.3.0)
+# nextyche (v0.5.0)
 Ein Projekt von **nextfield** | *AI. Tech. Insigths.*
 
-Lokaler, textbasierter KI-Assistent auf Basis von Ollama mit dauerhaftem Fakten- und Sitzungsgedächtnis sowie Zugriff auf einen freigegebenen Arbeitsordner (`workspace/`).
+Lokaler, autarker KI-Assistent auf Basis von Ollama mit zweistufigem Gedächtnis (`memory.json` & `history.json`), freigegebenem Dokumenten-Ordner (`workspace/`), PDF-Analyse und einem grafischen Split-Screen-HUD (`nextyche_hud.py`) inklusive integriertem Code-Studio.
 
-## Setup & Start
-1. Abhängigkeiten installieren (Ubuntu/Debian):
-   `sudo apt install python3-requests python3-pypdf`
-2. Modell bauen:
-   `ollama create nextyche -f Modelfile`
-3. Client starten:
-   `python3 nextyche.py`
+## Features (v0.5.0)
+- **Split-Screen-HUD (`nextyche_hud.py`):** Zweigeteilte Dark-Tech-Oberfläche mit Live-Streaming links und integriertem **CODE-STUDIO** (Zeilennummern, automatische Spracherkennung, VS-Code-inspiriertes Syntax-Highlighting via Pygments) rechts.
+- **Bidirektionaler Code-Workflow:** Code-Blöcke aus Antworten landen automatisch im Code-Studio; eigener Code kann direkt aus dem Studio (`Mit Code senden`) an `nextyche` übergeben werden.
+- **Ein-Klick-Steuerung:** `Erinnere dich` (Toggle-Merkmodus), `Gedächtnis` (Verwaltung & Löschfunktion), `Dateien` (klickbare Auswahl aus `workspace/`), `Chat kopieren`, `Code kopieren`, `Verlauf löschen` und `Beenden`.
+- **Zweistufiges Gedächtnis:** Dauerhafte Fakten in `memory.json` (bleiben nach Neustart und Reset erhalten) sowie begrenzter Sitzungsverlauf in `history.json`.
+- **Freigegebener Arbeitsordner (`workspace/`):** Sicheres Einlesen von PDF-Bedienungsanleitungen (`pypdf`), Code- und Textdateien.
+- **Terminal-Client (`nextyche.py`):** Vollwertige CLI-Alternative mit identischer Datenbasis.
 
-## Befehle im Chat
-- `/remember <Fakt>` – Speichert einen dauerhaften Fakt in `memory.json`
-- `/memories` – Listet alle gespeicherten Fakten auf
-- `/forget <Nr>` – Löscht einen gespeicherten Fakt anhand seiner Nummer
-- `/files` – Listet alle Dateien im freigegebenen Ordner `workspace/` auf
-- `/file <Datei> [Frage]` – Liest eine PDF- oder Textdatei aus `workspace/` ein und beantwortet direkt oder im weiteren Gespräch Fragen dazu
-- `/reset` – Löscht den laufenden Sitzungsverlauf (`history.json`), behält aber `memory.json`
-- `/exit` – Beendet den Client
+## Systemvoraussetzungen & Setup (Ubuntu / Debian)
+1. Systempakete installieren:
+   ```bash
+   sudo apt update
+   sudo apt install -y python3-requests python3-pypdf python3-tk python3-pil.imagetk python3-pygments
