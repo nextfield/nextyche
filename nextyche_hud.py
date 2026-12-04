@@ -1385,4 +1385,3 @@ if __name__ == "__main__":
 """
 pathlib.Path("nextyche_hud.py").write_text(code, encoding="utf-8")
 print("nextyche_hud.py (v0.6.1 mit Dateimanager-Button im Playground) aktualisiert!")
-'
