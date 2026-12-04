@@ -2,6 +2,8 @@ memory.json
 history.json
 workspace/*
 !workspace/.gitkeep
+playground/*
+!playground/.gitkeep
 __pycache__/
 *.pyc
 .env

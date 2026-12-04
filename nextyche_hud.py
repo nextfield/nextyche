@@ -29,6 +29,23 @@ except ImportError:
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+PLAYGROUND_SYSTEM_PROMPT = (
+    "Du hast Zugriff auf einen sicheren Sandbox-Arbeitsordner namens \"playground/\". "
+    "Wenn der Nutzer dich bittet, Ordner anzulegen, Dateien zu erstellen oder Code/Dateien in einem Projekt anzupassen, "
+    "nutze ausschließlich relative Pfade (ohne führenden Slash und ohne ..) mit folgenden exakten Steuer-Tags:\n"
+    "1. Ordner anlegen:\n"
+    "[[MKDIR: projektname/unterordner]]\n"
+    "2. Datei erstellen oder überschreiben:\n"
+    "[[WRITE_FILE: projektname/dateiname.py]]\n"
+    "```python\n"
+    "# vollständiger Dateiinhalt\n"
+    "```\n"
+    "[[END_FILE]]\n"
+    "Regeln: Gib innerhalb von [[WRITE_FILE: ...]] und [[END_FILE]] immer den vollständigen, lauffähigen Dateiinhalt aus "
+    "(keine Platzhalter wie \"... restlicher Code ...\"). Nutze diese Tags nur, wenn Dateien oder Ordner tatsächlich "
+    "erstellt oder geändert werden sollen."
+)
+
 
 def load_json(path, default):
     full_path = path if os.path.isabs(path) else os.path.join(BASE_DIR, path)
@@ -47,10 +64,13 @@ def save_json(path, data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def resolve_workspace_file(workspace_dir, filename):
-    base = os.path.abspath(workspace_dir if os.path.isabs(workspace_dir) else os.path.join(BASE_DIR, workspace_dir))
-    target = os.path.abspath(os.path.join(base, filename))
-    if not target.startswith(base + os.sep):
+def resolve_safe_subpath(root_dir_abs, rel_path):
+    clean_rel = rel_path.strip().lstrip("/\\")
+    if not clean_rel:
+        return None
+    base = os.path.realpath(root_dir_abs)
+    target = os.path.realpath(os.path.join(base, clean_rel))
+    if target == base or not target.startswith(base + os.sep):
         return None
     return target
 
@@ -93,31 +113,65 @@ def extract_code_blocks(markdown_text):
     return lang, "\n\n".join(parts)
 
 
+def strip_markdown_fences(raw_block):
+    text = raw_block.strip()
+    m = re.match(r"^```[a-zA-Z0-9_+-]*\r?\n(.*?)\r?\n```$", text, re.DOTALL)
+    if m:
+        return m.group(1)
+    if text.startswith("```") and text.endswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2:
+            return "\n".join(lines[1:-1])
+    return text
+
+
+def parse_playground_actions(reply_text):
+    mkdirs = []
+    for m in re.finditer(r"\[\[MKDIR:\s*(.+?)\s*\]\]", reply_text):
+        p = m.group(1).strip()
+        if p and p not in mkdirs:
+            mkdirs.append(p)
+
+    files = []
+    for m in re.finditer(r"\[\[WRITE_FILE:\s*(.+?)\s*\]\]\r?\n(.*?)\r?\n\[\[END_FILE\]\]", reply_text, re.DOTALL):
+        rel_path = m.group(1).strip()
+        content = strip_markdown_fences(m.group(2))
+        if rel_path:
+            files.append((rel_path, content))
+
+    return {"mkdirs": mkdirs, "files": files}
+
+
 class NextycheHUD:
     def __init__(self, root):
         self.root = root
         self.cfg = load_json("config.json", {})
         self.brand = self.cfg.get("brand", "nextfield")
         self.project = self.cfg.get("project", "nextyche")
-        self.version = self.cfg.get("version", "0.5.0")
+        self.version = self.cfg.get("version", "0.6.0")
         self.logo_file = self.cfg.get("logo_file", "Logo_N.png")
         self.api_url = self.cfg.get("api_url", "http://localhost:11434/api/chat")
         self.model = self.cfg.get("model", "nextyche")
         self.mem_file = self.cfg.get("memory_file", "memory.json")
         self.hist_file = self.cfg.get("history_file", "history.json")
         self.workspace_dir = self.cfg.get("workspace_dir", "workspace")
+        self.playground_dir = self.cfg.get("playground_dir", "playground")
+        self.playground_auto = bool(self.cfg.get("playground_auto_apply", True))
         self.max_hist = self.cfg.get("max_history_messages", 30)
         self.max_file_chars = self.cfg.get("max_file_chars", 12000)
 
         self.workspace_abs = self.workspace_dir if os.path.isabs(self.workspace_dir) else os.path.join(BASE_DIR, self.workspace_dir)
+        self.playground_abs = self.playground_dir if os.path.isabs(self.playground_dir) else os.path.join(BASE_DIR, self.playground_dir)
         os.makedirs(self.workspace_abs, exist_ok=True)
+        os.makedirs(self.playground_abs, exist_ok=True)
+
         self.memories = load_json(self.mem_file, [])
         self.history = load_json(self.hist_file, [])
 
         self.remember_mode = False
         self.is_generating = False
         self.logo_img = None
-        self.current_reply_buffer = ""
+        self.pending_actions = None
 
         # Dark Tech / VS-Code Farbpalette
         self.bg_main = "#0f141a"
@@ -130,11 +184,12 @@ class NextycheHUD:
         self.accent = "#00d4ff"
         self.accent_warn = "#f59e0b"
         self.accent_green = "#10b981"
+        self.accent_purple = "#a855f7"
         self.danger = "#ef4444"
 
         self.root.title(f"{self.brand} | {self.project} v{self.version}")
-        self.root.geometry("1340x780")
-        self.root.minsize(960, 580)
+        self.root.geometry("1380x800")
+        self.root.minsize(980, 600)
         self.root.configure(bg=self.bg_main)
 
         self._load_logo()
@@ -213,7 +268,7 @@ class NextycheHUD:
         btn_style = {
             "font": ("DejaVu Sans", 9, "bold"),
             "relief": tk.FLAT,
-            "padx": 11,
+            "padx": 10,
             "pady": 6,
             "cursor": "hand2",
             "bd": 0,
@@ -254,6 +309,38 @@ class NextycheHUD:
             **btn_style,
         )
         self.btn_files.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.btn_playground = tk.Button(
+            toolbar,
+            text="Playground",
+            bg=self.bg_panel,
+            fg=self.accent_purple,
+            activebackground=self.accent_purple,
+            activeforeground="#ffffff",
+            command=self.open_playground_window,
+            **btn_style,
+        )
+        self.btn_playground.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.btn_pg_mode = tk.Button(
+            toolbar,
+            text="",
+            command=self.toggle_playground_mode,
+            **btn_style,
+        )
+        self.btn_pg_mode.pack(side=tk.LEFT, padx=(0, 6))
+        self._refresh_pg_mode_button()
+
+        self.btn_apply_pg = tk.Button(
+            toolbar,
+            text="Änderungen anwenden",
+            bg=self.accent_green,
+            fg="#000000",
+            activebackground="#34d399",
+            activeforeground="#000000",
+            command=self.apply_pending_playground_actions,
+            **btn_style,
+        )
 
         self.btn_copy_chat = tk.Button(
             toolbar,
@@ -304,7 +391,7 @@ class NextycheHUD:
 
         # --- LINKE SEITE: CHAT ---
         left_pane = tk.Frame(paned, bg=self.bg_main)
-        paned.add(left_pane, minsize=440, width=720)
+        paned.add(left_pane, minsize=450, width=740)
 
         self.chat_box = scrolledtext.ScrolledText(
             left_pane,
@@ -323,11 +410,12 @@ class NextycheHUD:
         self.chat_box.tag_config("user_label", foreground="#38bdf8", font=("DejaVu Sans", 10, "bold"))
         self.chat_box.tag_config("ai_label", foreground="#34d399", font=("DejaVu Sans", 10, "bold"))
         self.chat_box.tag_config("sys_msg", foreground="#fbbf24", font=("DejaVu Sans", 9, "italic"))
+        self.chat_box.tag_config("pg_msg", foreground="#c084fc", font=("DejaVu Sans Mono", 9, "bold"))
         self.chat_box.tag_config("body", foreground=self.fg_text, font=("DejaVu Sans", 11))
 
-        # --- RECHTE SEITE: CODE-PANEL ---
+        # --- RECHTE SEITE: CODE-STUDIO ---
         right_pane = tk.Frame(paned, bg=self.bg_code)
-        paned.add(right_pane, minsize=380, width=580)
+        paned.add(right_pane, minsize=380, width=600)
 
         code_header = tk.Frame(right_pane, bg="#121821", padx=10, pady=6)
         code_header.pack(fill=tk.X)
@@ -361,6 +449,15 @@ class NextycheHUD:
         )
         lang_menu["menu"].config(bg=self.bg_panel, fg=self.fg_text)
         lang_menu.pack(side=tk.LEFT, padx=(10, 0))
+
+        self.code_file_label = tk.Label(
+            code_header,
+            text="",
+            font=("DejaVu Sans Mono", 8),
+            fg=self.fg_muted,
+            bg="#121821",
+        )
+        self.code_file_label.pack(side=tk.LEFT, padx=(8, 0))
 
         small_btn = {
             "font": ("DejaVu Sans", 8, "bold"),
@@ -405,7 +502,6 @@ class NextycheHUD:
             **small_btn,
         ).pack(side=tk.RIGHT)
 
-        # Editor-Container mit Zeilennummern + horizontalem/vertikalem Scrollbar
         editor_body = tk.Frame(right_pane, bg=self.bg_code)
         editor_body.pack(fill=tk.BOTH, expand=True)
 
@@ -515,8 +611,31 @@ class NextycheHUD:
         )
         self.btn_send.pack(side=tk.RIGHT)
 
+    def _refresh_pg_mode_button(self):
+        if self.playground_auto:
+            self.btn_pg_mode.config(
+                text="PG: AUTO",
+                bg="#271a38",
+                fg="#d8b4fe",
+                activebackground=self.accent_purple,
+                activeforeground="#ffffff",
+            )
+        else:
+            self.btn_pg_mode.config(
+                text="PG: BESTÄTIGEN",
+                bg=self.bg_panel,
+                fg=self.fg_muted,
+                activebackground="#334155",
+                activeforeground=self.fg_text,
+            )
+
+    def toggle_playground_mode(self):
+        self.playground_auto = not self.playground_auto
+        self._refresh_pg_mode_button()
+        mode_text = "AUTO (erstellt Ordner & Dateien direkt)" if self.playground_auto else "BESTÄTIGEN (wartet auf Klick auf 'Änderungen anwenden')"
+        self._append_text(f"System: Playground-Modus gewechselt -> {mode_text}\n\n", "sys_msg")
+
     def _setup_syntax_tags(self):
-        # VS-Code Dark+ inspirierte Farben
         self.code_box.tag_config("tok_keyword", foreground="#c586c0")
         self.code_box.tag_config("tok_name_func", foreground="#dcdcaa")
         self.code_box.tag_config("tok_name_class", foreground="#4ec9b0")
@@ -596,7 +715,7 @@ class NextycheHUD:
             if tag:
                 self.code_box.tag_add(tag, start_pos, end_pos)
 
-    def set_code_panel(self, code_text, lang=""):
+    def set_code_panel(self, code_text, lang="", label=""):
         if lang:
             lang_clean = lang.lower()
             if lang_clean == "py":
@@ -612,6 +731,7 @@ class NextycheHUD:
         else:
             self.code_lang_var.set("auto")
 
+        self.code_file_label.config(text=f"[{label}]" if label else "")
         self.code_box.delete("1.0", tk.END)
         self.code_box.insert("1.0", code_text)
         self._update_line_numbers()
@@ -620,6 +740,7 @@ class NextycheHUD:
     def clear_code_panel(self):
         self.code_box.delete("1.0", tk.END)
         self.code_lang_var.set("auto")
+        self.code_file_label.config(text="")
         self._update_line_numbers()
 
     def paste_into_code_panel(self):
@@ -627,6 +748,7 @@ class NextycheHUD:
             clip = self.root.clipboard_get()
             self.code_box.delete("1.0", tk.END)
             self.code_box.insert("1.0", clip)
+            self.code_file_label.config(text="")
             self._on_code_modified()
         except tk.TclError:
             pass
@@ -651,7 +773,7 @@ class NextycheHUD:
 
     def _update_status(self):
         self.status_label.config(
-            text=f"Modell: {self.model}  |  Fakten: {len(self.memories)}  |  Verlauf: {len(self.history)}  |  Ordner: ./{self.workspace_dir}/"
+            text=f"Modell: {self.model}  |  Fakten: {len(self.memories)}  |  Verlauf: {len(self.history)}  |  Ordner: ./{self.workspace_dir}/ & ./{self.playground_dir}/"
         )
 
     def _append_text(self, text, tag="body"):
@@ -663,7 +785,7 @@ class NextycheHUD:
     def _render_initial_history(self):
         if not self.history:
             self._append_text(
-                f"System: {self.brand} | {self.project} v{self.version} Split-Screen bereit.\n\n",
+                f"System: {self.brand} | {self.project} v{self.version} bereit (Split-Screen & Playground-Sandbox aktiv).\n\n",
                 "sys_msg",
             )
             return
@@ -673,7 +795,9 @@ class NextycheHUD:
             content = msg.get("content", "")
             if role == "user":
                 self._append_text("Du:\n", "user_label")
-                display_text = "[Dokument in den Kontext geladen]" if content.startswith("Ich habe dir die Datei '") else content
+                display_text = "[Dokument / Projektstruktur in den Kontext geladen]" if (
+                    content.startswith("Ich habe dir die Datei '") or content.startswith("Hier ist die aktuelle Verzeichnisstruktur von playground/:")
+                ) else content
                 self._append_text(f"{display_text}\n\n", "body")
             elif role == "assistant":
                 self._append_text(f"{self.project}:\n", "ai_label")
@@ -854,8 +978,186 @@ class NextycheHUD:
             command=win.destroy,
         ).pack(side=tk.RIGHT)
 
+    def _list_playground_tree(self):
+        items = []
+        for root_dir, dirs, files in os.walk(self.playground_abs):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            files = sorted(f for f in files if not f.startswith("."))
+            rel_root = os.path.relpath(root_dir, self.playground_abs)
+            if rel_root != ".":
+                items.append(("DIR", rel_root + "/"))
+            for f in files:
+                rel_f = f if rel_root == "." else os.path.join(rel_root, f)
+                items.append(("FILE", rel_f))
+        return items
+
+    def open_playground_window(self):
+        win = tk.Toplevel(self.root)
+        win.title(f"Playground Sandbox (./{self.playground_dir}/)")
+        win.geometry("640x440")
+        win.configure(bg=self.bg_main)
+
+        tk.Label(
+            win,
+            text=f"Von {self.project} verwaltete Ordner & Dateien in ./{self.playground_dir}/:",
+            font=("DejaVu Sans", 10, "bold"),
+            fg=self.accent_purple,
+            bg=self.bg_main,
+            pady=10,
+            padx=12,
+            anchor="w",
+        ).pack(fill=tk.X)
+
+        listbox = tk.Listbox(
+            win,
+            font=("DejaVu Sans Mono", 10),
+            bg=self.bg_panel,
+            fg=self.fg_text,
+            selectbackground=self.accent_purple,
+            selectforeground="#ffffff",
+            relief=tk.FLAT,
+            bd=8,
+        )
+        listbox.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 10))
+
+        items = self._list_playground_tree()
+        if not items:
+            listbox.insert(tk.END, "(Playground ist noch leer – bitte nextyche, ein Projekt anzulegen)")
+        else:
+            for kind, rel_path in items:
+                prefix = "[ORDNER] " if kind == "DIR" else "  [DATEI] "
+                listbox.insert(tk.END, f"{prefix}{rel_path}")
+
+        def open_in_studio(_event=None):
+            if not items:
+                return
+            sel = listbox.curselection()
+            if not sel:
+                return
+            kind, rel_path = items[sel[0]]
+            if kind != "FILE":
+                return
+            target = resolve_safe_subpath(self.playground_abs, rel_path)
+            if not target or not os.path.isfile(target):
+                return
+            with open(target, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+            ext = os.path.splitext(rel_path)[1].lower().lstrip(".")
+            self.set_code_panel(content, ext, label=f"playground/{rel_path}")
+            win.destroy()
+
+        def send_tree_to_context():
+            if self.is_generating:
+                return
+            tree_lines = [f"- ({k}) {p}" for k, p in items] if items else ["(leer)"]
+            tree_str = "\n".join(tree_lines)
+            win.destroy()
+            prompt = (
+                "Hier ist die aktuelle Verzeichnisstruktur von playground/:\n"
+                f"{tree_str}\n\n"
+                "Berücksichtige diese bestehenden Dateien für meine nächsten Anweisungen."
+            )
+            self._append_text("System: Aktuelle Playground-Struktur an nextyche übergeben.\n\n", "sys_msg")
+            self._send_prompt(prompt, show_in_chat=False)
+
+        listbox.bind("<Double-Button-1>", open_in_studio)
+
+        btn_bar = tk.Frame(win, bg=self.bg_main, padx=12, pady=8)
+        btn_bar.pack(fill=tk.X)
+
+        tk.Button(
+            btn_bar,
+            text="Im CODE-STUDIO öffnen",
+            font=("DejaVu Sans", 9, "bold"),
+            bg=self.accent_purple,
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=5,
+            command=open_in_studio,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            btn_bar,
+            text="Struktur an KI senden",
+            font=("DejaVu Sans", 9, "bold"),
+            bg=self.bg_panel,
+            fg=self.accent,
+            relief=tk.FLAT,
+            padx=12,
+            pady=5,
+            command=send_tree_to_context,
+        ).pack(side=tk.LEFT)
+
+        tk.Button(
+            btn_bar,
+            text="Schließen",
+            font=("DejaVu Sans", 9, "bold"),
+            bg=self.bg_panel,
+            fg=self.fg_text,
+            relief=tk.FLAT,
+            padx=12,
+            pady=5,
+            command=win.destroy,
+        ).pack(side=tk.RIGHT)
+
+    def _execute_playground_actions(self, actions):
+        created_dirs = 0
+        written_files = []
+        blocked = []
+
+        for rel_dir in actions.get("mkdirs", []):
+            target_dir = resolve_safe_subpath(self.playground_abs, rel_dir)
+            if not target_dir:
+                blocked.append(rel_dir)
+                continue
+            os.makedirs(target_dir, exist_ok=True)
+            created_dirs += 1
+
+        last_file_info = None
+        for rel_file, content in actions.get("files", []):
+            target_file = resolve_safe_subpath(self.playground_abs, rel_file)
+            if not target_file:
+                blocked.append(rel_file)
+                continue
+            os.makedirs(os.path.dirname(target_file), exist_ok=True)
+            with open(target_file, "w", encoding="utf-8") as f:
+                f.write(content)
+            written_files.append(rel_file)
+            last_file_info = (rel_file, content)
+
+        if created_dirs or written_files:
+            summary_parts = []
+            if created_dirs:
+                summary_parts.append(f"{created_dirs} Ordner")
+            if written_files:
+                summary_parts.append(f"{len(written_files)} Datei(en): " + ", ".join(written_files))
+            self._append_text(
+                f"[PLAYGROUND] Ausgeführt in ./{self.playground_dir}/ -> " + " | ".join(summary_parts) + "\n\n",
+                "pg_msg",
+            )
+
+        if blocked:
+            self._append_text(
+                f"System: Sicherheits-Blockade für Pfad(e) außerhalb von playground/: {', '.join(blocked)}\n\n",
+                "sys_msg",
+            )
+
+        if last_file_info:
+            rel_file, content = last_file_info
+            ext = os.path.splitext(rel_file)[1].lower().lstrip(".")
+            self.set_code_panel(content, ext, label=f"playground/{rel_file}")
+
+    def apply_pending_playground_actions(self):
+        if not self.pending_actions:
+            return
+        actions = self.pending_actions
+        self.pending_actions = None
+        self.btn_apply_pg.pack_forget()
+        self._execute_playground_actions(actions)
+
     def _process_workspace_file(self, filename):
-        filepath = resolve_workspace_file(self.workspace_dir, filename)
+        filepath = resolve_safe_subpath(self.workspace_abs, filename)
         if not filepath or not os.path.isfile(filepath):
             self._append_text(f"System: Datei '{filename}' nicht gefunden.\n\n", "sys_msg")
             return
@@ -875,7 +1177,7 @@ class NextycheHUD:
 
         ext = os.path.splitext(filename)[1].lower().lstrip(".")
         if ext in ("py", "sh", "json", "html", "css", "js", "sql", "c", "cpp", "txt", "md"):
-            self.set_code_panel(content, ext)
+            self.set_code_panel(content, ext, label=f"workspace/{filename}")
 
         prompt_text = (
             f"Ich habe dir die Datei '{filename}' aus meinem freigegebenen Ordner in den Kontext geladen:\n\n"
@@ -940,7 +1242,7 @@ class NextycheHUD:
         self._send_prompt(combined, show_in_chat=True)
 
     def _build_payload_messages(self):
-        payload_msgs = []
+        payload_msgs = [{"role": "system", "content": PLAYGROUND_SYSTEM_PROMPT}]
         if self.memories:
             mem_block = "Dauerhafte Fakten und Erinnerungen über den Nutzer:\n" + "\n".join(
                 f"- {m}" for m in self.memories
@@ -953,7 +1255,8 @@ class NextycheHUD:
         self.is_generating = True
         self.btn_send.config(state=tk.DISABLED)
         self.btn_send_with_code.config(state=tk.DISABLED)
-        self.current_reply_buffer = ""
+        self.pending_actions = None
+        self.btn_apply_pg.pack_forget()
 
         if show_in_chat:
             self._append_text("Du:\n", "user_label")
@@ -1006,9 +1309,24 @@ class NextycheHUD:
     def _finish_generation(self, success, full_reply):
         self._append_text("\n\n", "body")
         if success and full_reply:
-            lang, extracted_code = extract_code_blocks(full_reply)
-            if extracted_code:
-                self.set_code_panel(extracted_code, lang)
+            actions = parse_playground_actions(full_reply)
+            has_pg_ops = bool(actions["mkdirs"] or actions["files"])
+
+            if has_pg_ops:
+                if self.playground_auto:
+                    self._execute_playground_actions(actions)
+                else:
+                    self.pending_actions = actions
+                    self.btn_apply_pg.pack(side=tk.LEFT, padx=(0, 6), before=self.btn_copy_chat)
+                    self._append_text(
+                        f"System: {len(actions['mkdirs'])} Ordner & {len(actions['files'])} Datei(en) vorbereitet – klicke oben auf 'Änderungen anwenden'.\n\n",
+                        "sys_msg",
+                    )
+            else:
+                lang, extracted_code = extract_code_blocks(full_reply)
+                if extracted_code:
+                    self.set_code_panel(extracted_code, lang)
+
         self.is_generating = False
         self.btn_send.config(state=tk.NORMAL)
         self.btn_send_with_code.config(state=tk.NORMAL)

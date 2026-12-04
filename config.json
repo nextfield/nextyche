@@ -1,7 +1,7 @@
 {
   "brand": "nextfield",
   "project": "nextyche",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "logo_file": "Logo_N.png",
   "model": "nextyche",
   "api_url": "http://localhost:11434/api/chat",
@@ -9,6 +9,8 @@
   "memory_file": "memory.json",
   "history_file": "history.json",
   "workspace_dir": "workspace",
+  "playground_dir": "playground",
+  "playground_auto_apply": true,
   "max_history_messages": 30,
   "max_file_chars": 12000
 }
