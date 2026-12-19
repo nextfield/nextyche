@@ -1,5 +1,4 @@
-import pathlib
-code = """import json
+import json
 import os
 import platform
 import re
@@ -33,19 +32,19 @@ except ImportError:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 PLAYGROUND_SYSTEM_PROMPT = (
-    "Du hast Zugriff auf einen sicheren Sandbox-Arbeitsordner namens \\"playground/\\". "
+    "Du hast Zugriff auf einen sicheren Sandbox-Arbeitsordner namens \"playground/\". "
     "Wenn der Nutzer dich bittet, Ordner anzulegen, Dateien zu erstellen oder Code/Dateien in einem Projekt anzupassen, "
-    "nutze ausschließlich relative Pfade (ohne führenden Slash und ohne ..) mit folgenden exakten Steuer-Tags:\\n"
-    "1. Ordner anlegen:\\n"
-    "[[MKDIR: projektname/unterordner]]\\n"
-    "2. Datei erstellen oder überschreiben:\\n"
-    "[[WRITE_FILE: projektname/dateiname.py]]\\n"
-    "```python\\n"
-    "# vollständiger Dateiinhalt\\n"
-    "```\\n"
-    "[[END_FILE]]\\n"
+    "nutze ausschließlich relative Pfade (ohne führenden Slash und ohne ..) mit folgenden exakten Steuer-Tags:\n"
+    "1. Ordner anlegen:\n"
+    "[[MKDIR: projektname/unterordner]]\n"
+    "2. Datei erstellen oder überschreiben:\n"
+    "[[WRITE_FILE: projektname/dateiname.py]]\n"
+    "```python\n"
+    "# vollständiger Dateiinhalt\n"
+    "```\n"
+    "[[END_FILE]]\n"
     "Regeln: Gib innerhalb von [[WRITE_FILE: ...]] und [[END_FILE]] immer den vollständigen, lauffähigen Dateiinhalt aus "
-    "(keine Platzhalter wie \\"... restlicher Code ...\\"). Nutze diese Tags nur, wenn Dateien oder Ordner tatsächlich "
+    "(keine Platzhalter wie \"... restlicher Code ...\"). Nutze diese Tags nur, wenn Dateien oder Ordner tatsächlich "
     "erstellt oder geändert werden sollen."
 )
 
@@ -68,7 +67,7 @@ def save_json(path, data):
 
 
 def resolve_safe_subpath(root_dir_abs, rel_path):
-    clean_rel = rel_path.strip().lstrip("/\\\\")
+    clean_rel = rel_path.strip().lstrip("/\\")
     if not clean_rel:
         return None
     base = os.path.realpath(root_dir_abs)
@@ -106,8 +105,8 @@ def read_workspace_file(filepath, max_chars):
         for i, page in enumerate(reader.pages, start=1):
             page_text = page.extract_text() or ""
             if page_text.strip():
-                pages.append(f"--- Seite {i} ---\\n{page_text}")
-        text = "\\n\\n".join(pages)
+                pages.append(f"--- Seite {i} ---\n{page_text}")
+        text = "\n\n".join(pages)
     else:
         with open(filepath, "r", encoding="utf-8", errors="replace") as f:
             text = f.read()
@@ -120,7 +119,7 @@ def read_workspace_file(filepath, max_chars):
 
 
 def extract_code_blocks(markdown_text):
-    pattern = re.compile(r"```([a-zA-Z0-9_+-]*)\\n(.*?)```", re.DOTALL)
+    pattern = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.DOTALL)
     matches = pattern.findall(markdown_text)
     if not matches:
         return "", ""
@@ -130,31 +129,31 @@ def extract_code_blocks(markdown_text):
     parts = []
     for idx, (m_lang, m_code) in enumerate(matches, start=1):
         header = f"# --- Block {idx}" + (f" ({m_lang})" if m_lang else "") + " ---"
-        parts.append(f"{header}\\n{m_code.rstrip()}")
-    return lang, "\\n\\n".join(parts)
+        parts.append(f"{header}\n{m_code.rstrip()}")
+    return lang, "\n\n".join(parts)
 
 
 def strip_markdown_fences(raw_block):
     text = raw_block.strip()
-    m = re.match(r"^```[a-zA-Z0-9_+-]*\\r?\\n(.*?)\\r?\\n```$", text, re.DOTALL)
+    m = re.match(r"^```[a-zA-Z0-9_+-]*\r?\n(.*?)\r?\n```$", text, re.DOTALL)
     if m:
         return m.group(1)
     if text.startswith("```") and text.endswith("```"):
         lines = text.splitlines()
         if len(lines) >= 2:
-            return "\\n".join(lines[1:-1])
+            return "\n".join(lines[1:-1])
     return text
 
 
 def parse_playground_actions(reply_text):
     mkdirs = []
-    for m in re.finditer(r"\\[\\[MKDIR:\\s*(.+?)\\s*\\]\\]", reply_text):
+    for m in re.finditer(r"\[\[MKDIR:\s*(.+?)\s*\]\]", reply_text):
         p = m.group(1).strip()
         if p and p not in mkdirs:
             mkdirs.append(p)
 
     files = []
-    for m in re.finditer(r"\\[\\[WRITE_FILE:\\s*(.+?)\\s*\\]\\]\\r?\\n(.*?)\\r?\\n\\[\\[END_FILE\\]\\]", reply_text, re.DOTALL):
+    for m in re.finditer(r"\[\[WRITE_FILE:\s*(.+?)\s*\]\]\r?\n(.*?)\r?\n\[\[END_FILE\]\]", reply_text, re.DOTALL):
         rel_path = m.group(1).strip()
         content = strip_markdown_fences(m.group(2))
         if rel_path:
@@ -645,8 +644,8 @@ class NextycheHUD:
     def toggle_playground_mode(self):
         self.playground_auto = not self.playground_auto
         self._refresh_pg_mode_button()
-        mode_text = "AUTO (erstellt Ordner & Dateien direkt)" if self.playground_auto else "BESTÄTIGEN (wartet auf Klick auf \x27Änderungen anwenden\x27)"
-        self._append_text(f"System: Playground-Modus gewechselt -> {mode_text}\\n\\n", "sys_msg")
+        mode_text = "AUTO (erstellt Ordner & Dateien direkt)" if self.playground_auto else "BESTÄTIGEN (wartet auf Klick auf 'Änderungen anwenden')"
+        self._append_text(f"System: Playground-Modus gewechselt -> {mode_text}\n\n", "sys_msg")
 
     def _setup_syntax_tags(self):
         self.code_box.tag_config("tok_keyword", foreground="#c586c0")
@@ -668,7 +667,7 @@ class NextycheHUD:
 
     def _update_line_numbers(self):
         line_count = int(self.code_box.index("end-1c").split(".")[0])
-        numbers = "\\n".join(str(i) for i in range(1, line_count + 1))
+        numbers = "\n".join(str(i) for i in range(1, line_count + 1))
         self.line_numbers.config(state=tk.NORMAL)
         self.line_numbers.delete("1.0", tk.END)
         self.line_numbers.insert("1.0", numbers)
@@ -798,7 +797,7 @@ class NextycheHUD:
     def _render_initial_history(self):
         if not self.history:
             self._append_text(
-                f"System: {self.brand} | {self.project} v{self.version} bereit (Split-Screen & Playground-Sandbox aktiv).\\n\\n",
+                f"System: {self.brand} | {self.project} v{self.version} bereit (Split-Screen & Playground-Sandbox aktiv).\n\n",
                 "sys_msg",
             )
             return
@@ -807,14 +806,14 @@ class NextycheHUD:
             role = msg.get("role")
             content = msg.get("content", "")
             if role == "user":
-                self._append_text("Du:\\n", "user_label")
+                self._append_text("Du:\n", "user_label")
                 display_text = "[Dokument / Projektstruktur in den Kontext geladen]" if (
-                    content.startswith("Ich habe dir die Datei \x27") or content.startswith("Hier ist die aktuelle Verzeichnisstruktur von playground/:")
+                    content.startswith("Ich habe dir die Datei '") or content.startswith("Hier ist die aktuelle Verzeichnisstruktur von playground/:")
                 ) else content
-                self._append_text(f"{display_text}\\n\\n", "body")
+                self._append_text(f"{display_text}\n\n", "body")
             elif role == "assistant":
-                self._append_text(f"{self.project}:\\n", "ai_label")
-                self._append_text(f"{content}\\n\\n", "body")
+                self._append_text(f"{self.project}:\n", "ai_label")
+                self._append_text(f"{content}\n\n", "body")
                 extracted = extract_code_blocks(content)
                 if extracted[1]:
                     last_code = extracted
@@ -877,7 +876,7 @@ class NextycheHUD:
             save_json(self.mem_file, self.memories)
             self._update_status()
             refresh_list()
-            self._append_text(f"System: Fakt gelöscht -> {removed}\\n\\n", "sys_msg")
+            self._append_text(f"System: Fakt gelöscht -> {removed}\n\n", "sys_msg")
 
         refresh_list()
 
@@ -1071,20 +1070,20 @@ class NextycheHUD:
             try:
                 open_in_file_manager(target)
             except Exception as e:
-                self._append_text(f"System: Dateimanager konnte nicht geöffnet werden: {e}\\n\\n", "sys_msg")
+                self._append_text(f"System: Dateimanager konnte nicht geöffnet werden: {e}\n\n", "sys_msg")
 
         def send_tree_to_context():
             if self.is_generating:
                 return
             tree_lines = [f"- ({k}) {p}" for k, p in items] if items else ["(leer)"]
-            tree_str = "\\n".join(tree_lines)
+            tree_str = "\n".join(tree_lines)
             win.destroy()
             prompt = (
-                "Hier ist die aktuelle Verzeichnisstruktur von playground/:\\n"
-                f"{tree_str}\\n\\n"
+                "Hier ist die aktuelle Verzeichnisstruktur von playground/:\n"
+                f"{tree_str}\n\n"
                 "Berücksichtige diese bestehenden Dateien für meine nächsten Anweisungen."
             )
-            self._append_text("System: Aktuelle Playground-Struktur an nextyche übergeben.\\n\\n", "sys_msg")
+            self._append_text("System: Aktuelle Playground-Struktur an nextyche übergeben.\n\n", "sys_msg")
             self._send_prompt(prompt, show_in_chat=False)
 
         listbox.bind("<Double-Button-1>", open_in_studio)
@@ -1176,13 +1175,13 @@ class NextycheHUD:
             if written_files:
                 summary_parts.append(f"{len(written_files)} Datei(en): " + ", ".join(written_files))
             self._append_text(
-                f"[PLAYGROUND] Ausgeführt in ./{self.playground_dir}/ -> " + " | ".join(summary_parts) + "\\n\\n",
+                f"[PLAYGROUND] Ausgeführt in ./{self.playground_dir}/ -> " + " | ".join(summary_parts) + "\n\n",
                 "pg_msg",
             )
 
         if blocked:
             self._append_text(
-                f"System: Sicherheits-Blockade für Pfad(e) außerhalb von playground/: {', '.join(blocked)}\\n\\n",
+                f"System: Sicherheits-Blockade für Pfad(e) außerhalb von playground/: {', '.join(blocked)}\n\n",
                 "sys_msg",
             )
 
@@ -1202,29 +1201,29 @@ class NextycheHUD:
     def _process_workspace_file(self, filename):
         filepath = resolve_safe_subpath(self.workspace_abs, filename)
         if not filepath or not os.path.isfile(filepath):
-            self._append_text(f"System: Datei \x27{filename}\x27 nicht gefunden.\\n\\n", "sys_msg")
+            self._append_text(f"System: Datei '{filename}' nicht gefunden.\n\n", "sys_msg")
             return
 
         try:
             content, truncated = read_workspace_file(filepath, self.max_file_chars)
         except Exception as e:
-            self._append_text(f"System: Fehler beim Lesen von \x27{filename}\x27: {e}\\n\\n", "sys_msg")
+            self._append_text(f"System: Fehler beim Lesen von '{filename}': {e}\n\n", "sys_msg")
             return
 
         if not content.strip():
-            self._append_text(f"System: \x27{filename}\x27 enthält keinen lesbaren Text.\\n\\n", "sys_msg")
+            self._append_text(f"System: '{filename}' enthält keinen lesbaren Text.\n\n", "sys_msg")
             return
 
         trunc_note = f" (gekürzt auf {self.max_file_chars} Zeichen)" if truncated else ""
-        self._append_text(f"System: Datei \x27{filename}\x27 geladen ({len(content)} Zeichen{trunc_note}).\\n\\n", "sys_msg")
+        self._append_text(f"System: Datei '{filename}' geladen ({len(content)} Zeichen{trunc_note}).\n\n", "sys_msg")
 
         ext = os.path.splitext(filename)[1].lower().lstrip(".")
         if ext in ("py", "sh", "json", "html", "css", "js", "sql", "c", "cpp", "txt", "md"):
             self.set_code_panel(content, ext, label=f"workspace/{filename}")
 
         prompt_text = (
-            f"Ich habe dir die Datei \x27{filename}\x27 aus meinem freigegebenen Ordner in den Kontext geladen:\\n\\n"
-            f"```\\n{content}\\n```\\n\\n"
+            f"Ich habe dir die Datei '{filename}' aus meinem freigegebenen Ordner in den Kontext geladen:\n\n"
+            f"```\n{content}\n```\n\n"
             f"Bestätige kurz, worum es in der Datei geht, und warte auf meine Fragen dazu."
         )
         self._send_prompt(prompt_text, show_in_chat=False)
@@ -1238,7 +1237,7 @@ class NextycheHUD:
         self.chat_box.config(state=tk.NORMAL)
         self.chat_box.delete("1.0", tk.END)
         self.chat_box.config(state=tk.DISABLED)
-        self._append_text("System: Sitzungsverlauf gelöscht (dauerhafte Fakten bleiben erhalten).\\n\\n", "sys_msg")
+        self._append_text("System: Sitzungsverlauf gelöscht (dauerhafte Fakten bleiben erhalten).\n\n", "sys_msg")
 
     def exit_app(self):
         save_json(self.mem_file, self.memories)
@@ -1255,7 +1254,7 @@ class NextycheHUD:
             self.memories.append(text)
             save_json(self.mem_file, self.memories)
             self._update_status()
-            self._append_text(f"System: Gespeichert (#{len(self.memories)}) -> {text}\\n\\n", "sys_msg")
+            self._append_text(f"System: Gespeichert (#{len(self.memories)}) -> {text}\n\n", "sys_msg")
             self.toggle_remember_mode()
             return
 
@@ -1269,7 +1268,7 @@ class NextycheHUD:
             return
         code_text = self.code_box.get("1.0", "end-1c").strip()
         if not code_text:
-            self._append_text("System: Im Code-Studio rechts steht aktuell kein Code zum Senden.\\n\\n", "sys_msg")
+            self._append_text("System: Im Code-Studio rechts steht aktuell kein Code zum Senden.\n\n", "sys_msg")
             return
 
         question = self.input_entry.get().strip()
@@ -1278,16 +1277,16 @@ class NextycheHUD:
         lang_tag = "" if lang == "auto" else lang
 
         if question:
-            combined = f"{question}\\n\\n```{lang_tag}\\n{code_text}\\n```"
+            combined = f"{question}\n\n```{lang_tag}\n{code_text}\n```"
         else:
-            combined = f"Bitte analysiere und erkläre folgenden Code:\\n\\n```{lang_tag}\\n{code_text}\\n```"
+            combined = f"Bitte analysiere und erkläre folgenden Code:\n\n```{lang_tag}\n{code_text}\n```"
 
         self._send_prompt(combined, show_in_chat=True)
 
     def _build_payload_messages(self):
         payload_msgs = [{"role": "system", "content": PLAYGROUND_SYSTEM_PROMPT}]
         if self.memories:
-            mem_block = "Dauerhafte Fakten und Erinnerungen über den Nutzer:\\n" + "\\n".join(
+            mem_block = "Dauerhafte Fakten und Erinnerungen über den Nutzer:\n" + "\n".join(
                 f"- {m}" for m in self.memories
             )
             payload_msgs.append({"role": "system", "content": mem_block})
@@ -1302,14 +1301,14 @@ class NextycheHUD:
         self.btn_apply_pg.pack_forget()
 
         if show_in_chat:
-            self._append_text("Du:\\n", "user_label")
-            self._append_text(f"{prompt_text}\\n\\n", "body")
+            self._append_text("Du:\n", "user_label")
+            self._append_text(f"{prompt_text}\n\n", "body")
 
         self.history.append({"role": "user", "content": prompt_text})
         save_json(self.hist_file, self.history)
         self._update_status()
 
-        self._append_text(f"{self.project}:\\n", "ai_label")
+        self._append_text(f"{self.project}:\n", "ai_label")
 
         thread = threading.Thread(target=self._stream_response, daemon=True)
         thread.start()
@@ -1341,16 +1340,16 @@ class NextycheHUD:
         except requests.exceptions.ConnectionError:
             self.history.pop()
             save_json(self.hist_file, self.history)
-            self.root.after(0, self._append_text, "\\n[Fehler: Ollama läuft nicht auf localhost:11434]", "sys_msg")
+            self.root.after(0, self._append_text, "\n[Fehler: Ollama läuft nicht auf localhost:11434]", "sys_msg")
             self.root.after(0, self._finish_generation, False, "")
         except Exception as e:
             self.history.pop()
             save_json(self.hist_file, self.history)
-            self.root.after(0, self._append_text, f"\\n[Fehler: {e}]", "sys_msg")
+            self.root.after(0, self._append_text, f"\n[Fehler: {e}]", "sys_msg")
             self.root.after(0, self._finish_generation, False, "")
 
     def _finish_generation(self, success, full_reply):
-        self._append_text("\\n\\n", "body")
+        self._append_text("\n\n", "body")
         if success and full_reply:
             actions = parse_playground_actions(full_reply)
             has_pg_ops = bool(actions["mkdirs"] or actions["files"])
@@ -1362,7 +1361,7 @@ class NextycheHUD:
                     self.pending_actions = actions
                     self.btn_apply_pg.pack(side=tk.LEFT, padx=(0, 6), before=self.btn_copy_chat)
                     self._append_text(
-                        f"System: {len(actions[\x27mkdirs\x27])} Ordner & {len(actions[\x27files\x27])} Datei(en) vorbereitet – klicke oben auf \x27Änderungen anwenden\x27.\\n\\n",
+                        f"System: {len(actions['mkdirs'])} Ordner & {len(actions['files'])} Datei(en) vorbereitet – klicke oben auf 'Änderungen anwenden'.\n\n",
                         "sys_msg",
                     )
             else:
@@ -1382,6 +1381,3 @@ if __name__ == "__main__":
     app = NextycheHUD(root)
     root.protocol("WM_DELETE_WINDOW", app.exit_app)
     root.mainloop()
-"""
-pathlib.Path("nextyche_hud.py").write_text(code, encoding="utf-8")
-print("nextyche_hud.py (v0.6.1 mit Dateimanager-Button im Playground) aktualisiert!")
