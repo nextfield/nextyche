@@ -1,3 +1,4 @@
+import datetime
 import json
 import os
 import platform
@@ -5,7 +6,7 @@ import re
 import subprocess
 import threading
 import tkinter as tk
-from tkinter import scrolledtext
+from tkinter import scrolledtext, simpledialog
 import requests
 
 try:
@@ -32,7 +33,7 @@ except ImportError:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 PLAYGROUND_SYSTEM_PROMPT = (
-    "Du hast Zugriff auf einen sicheren Sandbox-Arbeitsordner namens \"playground/\". "
+    'Du hast Zugriff auf einen sicheren Sandbox-Arbeitsordner namens "playground/". '
     "Wenn der Nutzer dich bittet, Ordner anzulegen, Dateien zu erstellen oder Code/Dateien in einem Projekt anzupassen, "
     "nutze ausschließlich relative Pfade (ohne führenden Slash und ohne ..) mit folgenden exakten Steuer-Tags:\n"
     "1. Ordner anlegen:\n"
@@ -44,9 +45,26 @@ PLAYGROUND_SYSTEM_PROMPT = (
     "```\n"
     "[[END_FILE]]\n"
     "Regeln: Gib innerhalb von [[WRITE_FILE: ...]] und [[END_FILE]] immer den vollständigen, lauffähigen Dateiinhalt aus "
-    "(keine Platzhalter wie \"... restlicher Code ...\"). Nutze diese Tags nur, wenn Dateien oder Ordner tatsächlich "
+    '(keine Platzhalter wie "... restlicher Code ..."). Nutze diese Tags nur, wenn Dateien oder Ordner tatsächlich '
     "erstellt oder geändert werden sollen."
 )
+
+
+def now_iso():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def new_session_id():
+    return datetime.datetime.now().strftime("session_%Y%m%d_%H%M%S_%f")
+
+
+def make_auto_title(text, max_len=34):
+    clean = " ".join(text.strip().split())
+    if not clean:
+        return "Neuer Chat"
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip() + "…"
 
 
 def load_json(path, default):
@@ -168,12 +186,13 @@ class NextycheHUD:
         self.cfg = load_json("config.json", {})
         self.brand = self.cfg.get("brand", "nextfield")
         self.project = self.cfg.get("project", "nextyche")
-        self.version = self.cfg.get("version", "0.6.1")
+        self.version = self.cfg.get("version", "0.7.0")
         self.logo_file = self.cfg.get("logo_file", "Logo_N.png")
         self.api_url = self.cfg.get("api_url", "http://localhost:11434/api/chat")
         self.model = self.cfg.get("model", "nextyche")
         self.mem_file = self.cfg.get("memory_file", "memory.json")
         self.hist_file = self.cfg.get("history_file", "history.json")
+        self.sessions_dir = self.cfg.get("sessions_dir", "sessions")
         self.workspace_dir = self.cfg.get("workspace_dir", "workspace")
         self.playground_dir = self.cfg.get("playground_dir", "playground")
         self.playground_auto = bool(self.cfg.get("playground_auto_apply", True))
@@ -182,11 +201,16 @@ class NextycheHUD:
 
         self.workspace_abs = self.workspace_dir if os.path.isabs(self.workspace_dir) else os.path.join(BASE_DIR, self.workspace_dir)
         self.playground_abs = self.playground_dir if os.path.isabs(self.playground_dir) else os.path.join(BASE_DIR, self.playground_dir)
+        self.sessions_abs = self.sessions_dir if os.path.isabs(self.sessions_dir) else os.path.join(BASE_DIR, self.sessions_dir)
         os.makedirs(self.workspace_abs, exist_ok=True)
         os.makedirs(self.playground_abs, exist_ok=True)
+        os.makedirs(self.sessions_abs, exist_ok=True)
 
         self.memories = load_json(self.mem_file, [])
-        self.history = load_json(self.hist_file, [])
+        self.sessions = []
+        self.current_session = None
+        self.history = []
+        self.sidebar_visible = True
 
         self.remember_mode = False
         self.is_generating = False
@@ -195,6 +219,7 @@ class NextycheHUD:
 
         self.bg_main = "#0f141a"
         self.bg_panel = "#161d26"
+        self.bg_sidebar = "#111720"
         self.bg_code = "#0b0f14"
         self.bg_gutter = "#111720"
         self.bg_input = "#1c2530"
@@ -207,13 +232,168 @@ class NextycheHUD:
         self.danger = "#ef4444"
 
         self.root.title(f"{self.brand} | {self.project} v{self.version}")
-        self.root.geometry("1380x800")
-        self.root.minsize(980, 600)
+        self.root.geometry("1480x820")
+        self.root.minsize(1050, 620)
         self.root.configure(bg=self.bg_main)
 
+        self._load_sessions_from_disk()
         self._load_logo()
         self._build_ui()
-        self._render_initial_history()
+        self._refresh_session_list()
+        self._render_current_session()
+
+    def _session_path(self, session_id):
+        return os.path.join(self.sessions_abs, f"{session_id}.json")
+
+    def _load_sessions_from_disk(self):
+        loaded = []
+        for fname in os.listdir(self.sessions_abs):
+            if not fname.endswith(".json"):
+                continue
+            fpath = os.path.join(self.sessions_abs, fname)
+            data = load_json(fpath, None)
+            if isinstance(data, dict) and data.get("id"):
+                loaded.append(data)
+
+        if not loaded:
+            legacy_hist = load_json(self.hist_file, [])
+            sid = new_session_id()
+            title = "Importierter Chat" if legacy_hist else "Neuer Chat"
+            if legacy_hist:
+                first_user = next((m.get("content", "") for m in legacy_hist if m.get("role") == "user"), "")
+                if first_user and not first_user.startswith("Ich habe dir die Datei '"):
+                    title = make_auto_title(first_user)
+            session = {
+                "id": sid,
+                "title": title,
+                "created_at": now_iso(),
+                "updated_at": now_iso(),
+                "messages": legacy_hist if isinstance(legacy_hist, list) else [],
+            }
+            save_json(self._session_path(sid), session)
+            loaded.append(session)
+
+        loaded.sort(key=lambda s: s.get("updated_at", ""), reverse=True)
+        self.sessions = loaded
+        self.current_session = self.sessions[0]
+        self.history = self.current_session.setdefault("messages", [])
+
+    def _save_current_session(self):
+        if not self.current_session:
+            return
+        self.current_session["updated_at"] = now_iso()
+        self.current_session["messages"] = self.history
+        save_json(self._session_path(self.current_session["id"]), self.current_session)
+        # Parallel kompatibel halten für die CLI (nextyche.py)
+        save_json(self.hist_file, self.history)
+        self.sessions.sort(key=lambda s: s.get("updated_at", ""), reverse=True)
+
+    def _refresh_session_list(self):
+        if not hasattr(self, "session_listbox"):
+            return
+        self.session_listbox.delete(0, tk.END)
+        active_idx = 0
+        for idx, sess in enumerate(self.sessions):
+            title = sess.get("title", "Neuer Chat")
+            count = len(sess.get("messages", []))
+            self.session_listbox.insert(tk.END, f" {title}  ({count})")
+            if self.current_session and sess["id"] == self.current_session["id"]:
+                active_idx = idx
+        if self.sessions:
+            self.session_listbox.selection_clear(0, tk.END)
+            self.session_listbox.selection_set(active_idx)
+            self.session_listbox.activate(active_idx)
+
+    def create_new_session(self):
+        if self.is_generating:
+            return
+        sid = new_session_id()
+        session = {
+            "id": sid,
+            "title": "Neuer Chat",
+            "created_at": now_iso(),
+            "updated_at": now_iso(),
+            "messages": [],
+        }
+        self.sessions.insert(0, session)
+        self.current_session = session
+        self.history = session["messages"]
+        self._save_current_session()
+        self._refresh_session_list()
+        self._render_current_session()
+        self._update_status()
+        self.input_entry.focus_set()
+
+    def on_select_session(self, _event=None):
+        if self.is_generating:
+            self._refresh_session_list()
+            return
+        sel = self.session_listbox.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        if idx >= len(self.sessions):
+            return
+        chosen = self.sessions[idx]
+        if self.current_session and chosen["id"] == self.current_session["id"]:
+            return
+        self.current_session = chosen
+        self.history = chosen.setdefault("messages", [])
+        self.pending_actions = None
+        self.btn_apply_pg.pack_forget()
+        self._render_current_session()
+        self._update_status()
+
+    def rename_selected_session(self, _event=None):
+        if not self.current_session:
+            return
+        old_title = self.current_session.get("title", "Neuer Chat")
+        new_title = simpledialog.askstring(
+            "Chat umbenennen",
+            "Neuer Name für diese Sitzung:",
+            initialvalue=old_title,
+            parent=self.root,
+        )
+        if new_title is None:
+            return
+        new_title = new_title.strip()
+        if not new_title:
+            return
+        self.current_session["title"] = new_title
+        self._save_current_session()
+        self._refresh_session_list()
+        self._update_status()
+
+    def delete_selected_session(self):
+        if self.is_generating or not self.current_session:
+            return
+        sid = self.current_session["id"]
+        fpath = self._session_path(sid)
+        if os.path.exists(fpath):
+            try:
+                os.remove(fpath)
+            except OSError:
+                pass
+        self.sessions = [s for s in self.sessions if s["id"] != sid]
+        if not self.sessions:
+            self.create_new_session()
+            return
+        self.current_session = self.sessions[0]
+        self.history = self.current_session.setdefault("messages", [])
+        self._save_current_session()
+        self._refresh_session_list()
+        self._render_current_session()
+        self._update_status()
+
+    def toggle_sidebar(self):
+        if self.sidebar_visible:
+            self.paned.forget(self.sidebar_pane)
+            self.sidebar_visible = False
+            self.btn_toggle_sidebar.config(bg=self.bg_panel, fg=self.fg_text)
+        else:
+            self.paned.add(self.sidebar_pane, before=self.chat_pane, minsize=180, width=230)
+            self.sidebar_visible = True
+            self.btn_toggle_sidebar.config(bg="#1e293b", fg=self.accent)
 
     def _load_logo(self):
         logo_path = self.logo_file if os.path.isabs(self.logo_file) else os.path.join(BASE_DIR, self.logo_file)
@@ -277,7 +457,6 @@ class NextycheHUD:
             bg=self.bg_panel,
         )
         self.status_label.pack(side=tk.RIGHT)
-        self._update_status()
 
         toolbar = tk.Frame(self.root, bg=self.bg_main, padx=14, pady=8)
         toolbar.pack(fill=tk.X)
@@ -290,6 +469,18 @@ class NextycheHUD:
             "cursor": "hand2",
             "bd": 0,
         }
+
+        self.btn_toggle_sidebar = tk.Button(
+            toolbar,
+            text="Chats",
+            bg="#1e293b",
+            fg=self.accent,
+            activebackground=self.accent,
+            activeforeground="#000000",
+            command=self.toggle_sidebar,
+            **btn_style,
+        )
+        self.btn_toggle_sidebar.pack(side=tk.LEFT, padx=(0, 6))
 
         self.btn_remember = tk.Button(
             toolbar,
@@ -395,7 +586,7 @@ class NextycheHUD:
         )
         self.btn_exit.pack(side=tk.RIGHT)
 
-        paned = tk.PanedWindow(
+        self.paned = tk.PanedWindow(
             self.root,
             orient=tk.HORIZONTAL,
             bg="#24303e",
@@ -403,13 +594,94 @@ class NextycheHUD:
             sashrelief=tk.FLAT,
             bd=0,
         )
-        paned.pack(fill=tk.BOTH, expand=True, padx=14, pady=(2, 4))
+        self.paned.pack(fill=tk.BOTH, expand=True, padx=14, pady=(2, 4))
 
-        left_pane = tk.Frame(paned, bg=self.bg_main)
-        paned.add(left_pane, minsize=450, width=740)
+        # --- Linke Spalte: Chat-Sidebar ---
+        self.sidebar_pane = tk.Frame(self.paned, bg=self.bg_sidebar)
+        self.paned.add(self.sidebar_pane, minsize=180, width=230)
+
+        sb_header = tk.Frame(self.sidebar_pane, bg="#121821", padx=8, pady=6)
+        sb_header.pack(fill=tk.X)
+
+        tk.Label(
+            sb_header,
+            text="CHATS",
+            font=("DejaVu Sans Mono", 9, "bold"),
+            fg=self.accent,
+            bg="#121821",
+        ).pack(side=tk.LEFT)
+
+        tk.Button(
+            self.sidebar_pane,
+            text="+ Neuer Chat",
+            font=("DejaVu Sans", 9, "bold"),
+            bg=self.accent,
+            fg="#000000",
+            activebackground="#38bdf8",
+            activeforeground="#000000",
+            relief=tk.FLAT,
+            pady=6,
+            cursor="hand2",
+            command=self.create_new_session,
+        ).pack(fill=tk.X, padx=8, pady=8)
+
+        self.session_listbox = tk.Listbox(
+            self.sidebar_pane,
+            font=("DejaVu Sans", 9),
+            bg=self.bg_sidebar,
+            fg=self.fg_text,
+            selectbackground="#1e293b",
+            selectforeground=self.accent,
+            activestyle="none",
+            relief=tk.FLAT,
+            highlightthickness=0,
+            bd=4,
+            exportselection=False,
+        )
+        self.session_listbox.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
+        self.session_listbox.bind("<<ListboxSelect>>", self.on_select_session)
+        self.session_listbox.bind("<Double-Button-1>", self.rename_selected_session)
+
+        sb_footer = tk.Frame(self.sidebar_pane, bg=self.bg_sidebar, padx=8, pady=6)
+        sb_footer.pack(fill=tk.X)
+
+        sb_btn = {
+            "font": ("DejaVu Sans", 8, "bold"),
+            "relief": tk.FLAT,
+            "padx": 6,
+            "pady": 4,
+            "cursor": "hand2",
+            "bd": 0,
+        }
+
+        tk.Button(
+            sb_footer,
+            text="Umbenennen",
+            bg=self.bg_panel,
+            fg=self.fg_text,
+            activebackground="#334155",
+            activeforeground=self.fg_text,
+            command=self.rename_selected_session,
+            **sb_btn,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+
+        tk.Button(
+            sb_footer,
+            text="Löschen",
+            bg="#2b1619",
+            fg="#fca5a5",
+            activebackground=self.danger,
+            activeforeground="#ffffff",
+            command=self.delete_selected_session,
+            **sb_btn,
+        ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
+
+        # --- Mittlere Spalte: Aktiver Chat ---
+        self.chat_pane = tk.Frame(self.paned, bg=self.bg_main)
+        self.paned.add(self.chat_pane, minsize=400, width=670)
 
         self.chat_box = scrolledtext.ScrolledText(
-            left_pane,
+            self.chat_pane,
             wrap=tk.WORD,
             font=("DejaVu Sans", 11),
             bg=self.bg_panel,
@@ -428,8 +700,9 @@ class NextycheHUD:
         self.chat_box.tag_config("pg_msg", foreground="#c084fc", font=("DejaVu Sans Mono", 9, "bold"))
         self.chat_box.tag_config("body", foreground=self.fg_text, font=("DejaVu Sans", 11))
 
-        right_pane = tk.Frame(paned, bg=self.bg_code)
-        paned.add(right_pane, minsize=380, width=600)
+        # --- Rechte Spalte: CODE-STUDIO ---
+        right_pane = tk.Frame(self.paned, bg=self.bg_code)
+        self.paned.add(right_pane, minsize=360, width=540)
 
         code_header = tk.Frame(right_pane, bg="#121821", padx=10, pady=6)
         code_header.pack(fill=tk.X)
@@ -623,6 +896,8 @@ class NextycheHUD:
         )
         self.btn_send.pack(side=tk.RIGHT)
 
+        self._update_status()
+
     def _refresh_pg_mode_button(self):
         if self.playground_auto:
             self.btn_pg_mode.config(
@@ -784,8 +1059,9 @@ class NextycheHUD:
         self.root.after(1400, lambda: self.btn_copy_chat.config(text="Chat kopieren", bg=self.bg_panel, fg=self.fg_text))
 
     def _update_status(self):
+        chat_title = self.current_session.get("title", "Neuer Chat") if self.current_session else "-"
         self.status_label.config(
-            text=f"Modell: {self.model}  |  Fakten: {len(self.memories)}  |  Verlauf: {len(self.history)}  |  Ordner: ./{self.workspace_dir}/ & ./{self.playground_dir}/"
+            text=f"Modell: {self.model}  |  Chat: {chat_title} ({len(self.history)})  |  Chats: {len(self.sessions)}  |  Fakten: {len(self.memories)}"
         )
 
     def _append_text(self, text, tag="body"):
@@ -794,13 +1070,19 @@ class NextycheHUD:
         self.chat_box.see(tk.END)
         self.chat_box.config(state=tk.DISABLED)
 
-    def _render_initial_history(self):
+    def _render_current_session(self):
+        self.chat_box.config(state=tk.NORMAL)
+        self.chat_box.delete("1.0", tk.END)
+        self.chat_box.config(state=tk.DISABLED)
+
         if not self.history:
             self._append_text(
-                f"System: {self.brand} | {self.project} v{self.version} bereit (Split-Screen & Playground-Sandbox aktiv).\n\n",
+                f"System: {self.brand} | {self.project} v{self.version} bereit (Multi-Session & Playground-Sandbox aktiv).\n\n",
                 "sys_msg",
             )
+            self.clear_code_panel()
             return
+
         last_code = ("", "")
         for msg in self.history[-self.max_hist:]:
             role = msg.get("role")
@@ -819,6 +1101,8 @@ class NextycheHUD:
                     last_code = extracted
         if last_code[1]:
             self.set_code_panel(last_code[1], last_code[0])
+        else:
+            self.clear_code_panel()
 
     def toggle_remember_mode(self):
         self.remember_mode = not self.remember_mode
@@ -1232,16 +1516,15 @@ class NextycheHUD:
         if self.is_generating:
             return
         self.history.clear()
-        save_json(self.hist_file, self.history)
+        self._save_current_session()
+        self._refresh_session_list()
         self._update_status()
-        self.chat_box.config(state=tk.NORMAL)
-        self.chat_box.delete("1.0", tk.END)
-        self.chat_box.config(state=tk.DISABLED)
-        self._append_text("System: Sitzungsverlauf gelöscht (dauerhafte Fakten bleiben erhalten).\n\n", "sys_msg")
+        self._render_current_session()
+        self._append_text("System: Verlauf dieses Chats gelöscht (andere Chats & dauerhafte Fakten bleiben erhalten).\n\n", "sys_msg")
 
     def exit_app(self):
         save_json(self.mem_file, self.memories)
-        save_json(self.hist_file, self.history)
+        self._save_current_session()
         self.root.destroy()
 
     def on_send(self, _event=None):
@@ -1303,9 +1586,12 @@ class NextycheHUD:
         if show_in_chat:
             self._append_text("Du:\n", "user_label")
             self._append_text(f"{prompt_text}\n\n", "body")
+            if self.current_session and self.current_session.get("title") == "Neuer Chat":
+                self.current_session["title"] = make_auto_title(prompt_text)
 
         self.history.append({"role": "user", "content": prompt_text})
-        save_json(self.hist_file, self.history)
+        self._save_current_session()
+        self._refresh_session_list()
         self._update_status()
 
         self._append_text(f"{self.project}:\n", "ai_label")
@@ -1334,17 +1620,17 @@ class NextycheHUD:
                         break
 
             self.history.append({"role": "assistant", "content": full_reply})
-            save_json(self.hist_file, self.history)
+            self._save_current_session()
             self.root.after(0, self._finish_generation, True, full_reply)
 
         except requests.exceptions.ConnectionError:
             self.history.pop()
-            save_json(self.hist_file, self.history)
+            self._save_current_session()
             self.root.after(0, self._append_text, "\n[Fehler: Ollama läuft nicht auf localhost:11434]", "sys_msg")
             self.root.after(0, self._finish_generation, False, "")
         except Exception as e:
             self.history.pop()
-            save_json(self.hist_file, self.history)
+            self._save_current_session()
             self.root.after(0, self._append_text, f"\n[Fehler: {e}]", "sys_msg")
             self.root.after(0, self._finish_generation, False, "")
 
@@ -1372,6 +1658,7 @@ class NextycheHUD:
         self.is_generating = False
         self.btn_send.config(state=tk.NORMAL)
         self.btn_send_with_code.config(state=tk.NORMAL)
+        self._refresh_session_list()
         self._update_status()
         self.input_entry.focus_set()
 

@@ -1,9 +1,12 @@
-memory.json
-history.json
 workspace/*
 !workspace/.gitkeep
 playground/*
 !playground/.gitkeep
+sessions/*
+!sessions/.gitkeep
+memory.json
+history.json
+*.desktop
 __pycache__/
 *.pyc
 .env
