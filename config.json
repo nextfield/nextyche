@@ -1,11 +1,10 @@
 {
   "brand": "nextfield",
   "project": "nextyche",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "logo_file": "Logo_N.png",
-  "model": "nextyche",
   "api_url": "http://localhost:11434/api/chat",
-  "stream": true,
+  "model": "nextyche",
   "repeat_penalty": 1.15,
   "web_search_max_results": 4,
   "memory_file": "memory.json",

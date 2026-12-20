@@ -1,10 +1,10 @@
 [Desktop Entry]
-Version=1.0
 Type=Application
-Name=nextyche
-Comment=Lokaler KI-Assistent von nextfield (AI. Tech. Insigths.)
-Exec=/bin/bash "/home/manuel/_nextfield-Projekte/nextfield - nextyche/start_nextyche.sh"
-Path=/home/manuel/_nextfield-Projekte/nextfield - nextyche/
+Name=nextyche v0.8.2
+Comment=nextfield | nextyche Lokaler KI-Assistent (Ollama HUD)
+Exec=python3 "/home/manuel/_nextfield-Projekte/nextfield - nextyche/nextyche_hud.py"
+Path=/home/manuel/_nextfield-Projekte/nextfield - nextyche
 Icon=/home/manuel/_nextfield-Projekte/nextfield - nextyche/Logo_N.png
 Terminal=false
 Categories=Utility;Development;
+StartupNotify=false

@@ -103,6 +103,18 @@ def make_auto_title(text, max_len=34):
     return clean[: max_len - 1].rstrip() + "…"
 
 
+def clean_ai_title(raw_title, max_len=42):
+    text = raw_title.strip().splitlines()[0] if raw_title.strip() else ""
+    text = re.sub(r'^["\'„“”`\-•\*:\s]+', "", text)
+    text = re.sub(r'["\'„“”`\.\!\?,;:\s]+$', "", text)
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text
+
+
 def load_json(path, default):
     full_path = path if os.path.isabs(path) else os.path.join(BASE_DIR, path)
     if not os.path.exists(full_path):
@@ -269,7 +281,7 @@ class NextycheHUD:
         self.cfg = load_json("config.json", {})
         self.brand = self.cfg.get("brand", "nextfield")
         self.project = self.cfg.get("project", "nextyche")
-        self.version = self.cfg.get("version", "0.8.1")
+        self.version = self.cfg.get("version", "0.8.2")
         self.logo_file = self.cfg.get("logo_file", "Logo_N.png")
         self.api_url = self.cfg.get("api_url", "http://localhost:11434/api/chat")
         self.model = self.cfg.get("model", "nextyche")
@@ -301,6 +313,7 @@ class NextycheHUD:
         self.sessions_abs = ""
         self.memories = []
         self.sessions = []
+        self.session_display_items = []
         self.current_session = None
         self.history = []
 
@@ -339,26 +352,31 @@ class NextycheHUD:
         self._refresh_session_list()
         self._render_current_session()
 
+    def _get_profile_sessions_dir(self, profile):
+        pid = profile.get("id", "default")
+        if pid == "default":
+            return (
+                self.root_sessions_dir
+                if os.path.isabs(self.root_sessions_dir)
+                else os.path.join(BASE_DIR, self.root_sessions_dir)
+            )
+        return os.path.join(self.profiles_abs, pid, "sessions")
+
     def _apply_profile_paths(self, profile):
         self.active_profile = profile
         pid = profile.get("id", "default")
         if pid == "default":
             self.mem_file = self.root_mem_file
             self.hist_file = self.root_hist_file
-            self.sessions_abs = (
-                self.root_sessions_dir
-                if os.path.isabs(self.root_sessions_dir)
-                else os.path.join(BASE_DIR, self.root_sessions_dir)
-            )
         else:
             pdir = os.path.join(self.profiles_abs, pid)
             self.mem_file = os.path.join(pdir, "memory.json")
             self.hist_file = os.path.join(pdir, "history.json")
-            self.sessions_abs = os.path.join(pdir, "sessions")
+        self.sessions_abs = self._get_profile_sessions_dir(profile)
         os.makedirs(self.sessions_abs, exist_ok=True)
         self.memories = load_json(self.mem_file, [])
 
-    def switch_profile_by_name(self, selected_name):
+    def switch_profile_by_name(self, selected_name, keep_search=False):
         if self.is_generating:
             self.profile_var.set(self.active_profile.get("name", "Standard"))
             return
@@ -370,12 +388,15 @@ class NextycheHUD:
         self.btn_apply_pg.pack_forget()
         self._apply_profile_paths(target)
         self._load_sessions_from_disk()
+        if not keep_search and hasattr(self, "search_var"):
+            self.search_var.set("")
         self._refresh_session_list()
         self._render_current_session()
         self._update_status()
 
-    def _session_path(self, session_id):
-        return os.path.join(self.sessions_abs, f"{session_id}.json")
+    def _session_path(self, session_id, sessions_dir=None):
+        sdir = sessions_dir or self.sessions_abs
+        return os.path.join(sdir, f"{session_id}.json")
 
     def _load_sessions_from_disk(self):
         loaded = []
@@ -401,6 +422,8 @@ class NextycheHUD:
                 "created_at": now_iso(),
                 "updated_at": now_iso(),
                 "messages": legacy_hist if isinstance(legacy_hist, list) else [],
+                "ai_titled": bool(legacy_hist),
+                "manual_title": False,
             }
             save_json(self._session_path(sid), session)
             loaded.append(session)
@@ -420,12 +443,73 @@ class NextycheHUD:
             save_json(self.hist_file, self.history)
         self.sessions.sort(key=lambda s: s.get("updated_at", ""), reverse=True)
 
+    def _search_all_profiles(self, query):
+        q = query.strip().lower()
+        matches = []
+        for profile in self.profiles:
+            pid = profile.get("id", "default")
+            if pid == self.active_profile.get("id"):
+                profile_sessions = self.sessions
+            else:
+                sdir = self._get_profile_sessions_dir(profile)
+                profile_sessions = []
+                if os.path.isdir(sdir):
+                    for fname in os.listdir(sdir):
+                        if not fname.endswith(".json"):
+                            continue
+                        data = load_json(os.path.join(sdir, fname), None)
+                        if isinstance(data, dict) and data.get("id"):
+                            profile_sessions.append(data)
+
+            for sess in profile_sessions:
+                title = sess.get("title", "Neuer Chat")
+                if q in title.lower():
+                    matches.append((profile, sess))
+                    continue
+                hit = False
+                for msg in sess.get("messages", []):
+                    if q in msg.get("content", "").lower():
+                        hit = True
+                        break
+                if hit:
+                    matches.append((profile, sess))
+
+        matches.sort(key=lambda item: item[1].get("updated_at", ""), reverse=True)
+        return matches
+
     def _refresh_session_list(self):
         if not hasattr(self, "session_listbox"):
             return
+        query = self.search_var.get().strip() if hasattr(self, "search_var") else ""
         self.session_listbox.delete(0, tk.END)
+        self.session_display_items = []
+
+        if query:
+            matches = self._search_all_profiles(query)
+            if not matches:
+                self.session_listbox.insert(tk.END, " (Keine Treffer gefunden)")
+                return
+            active_idx = None
+            for idx, (profile, sess) in enumerate(matches):
+                self.session_display_items.append((profile, sess))
+                pname = profile.get("name", profile.get("id", "Profil"))
+                title = sess.get("title", "Neuer Chat")
+                count = len(sess.get("messages", []))
+                self.session_listbox.insert(tk.END, f" [{pname}] {title} ({count})")
+                if (
+                    self.current_session
+                    and profile.get("id") == self.active_profile.get("id")
+                    and sess.get("id") == self.current_session.get("id")
+                ):
+                    active_idx = idx
+            if active_idx is not None:
+                self.session_listbox.selection_set(active_idx)
+                self.session_listbox.activate(active_idx)
+            return
+
         active_idx = 0
         for idx, sess in enumerate(self.sessions):
+            self.session_display_items.append((self.active_profile, sess))
             title = sess.get("title", "Neuer Chat")
             count = len(sess.get("messages", []))
             self.session_listbox.insert(tk.END, f" {title}  ({count})")
@@ -436,9 +520,16 @@ class NextycheHUD:
             self.session_listbox.selection_set(active_idx)
             self.session_listbox.activate(active_idx)
 
+    def clear_search(self):
+        if hasattr(self, "search_var"):
+            self.search_var.set("")
+            self._refresh_session_list()
+
     def create_new_session(self):
         if self.is_generating:
             return
+        if hasattr(self, "search_var") and self.search_var.get().strip():
+            self.search_var.set("")
         sid = new_session_id()
         session = {
             "id": sid,
@@ -446,6 +537,8 @@ class NextycheHUD:
             "created_at": now_iso(),
             "updated_at": now_iso(),
             "messages": [],
+            "ai_titled": False,
+            "manual_title": False,
         }
         self.sessions.insert(0, session)
         self.current_session = session
@@ -464,9 +557,27 @@ class NextycheHUD:
         if not sel:
             return
         idx = sel[0]
-        if idx >= len(self.sessions):
+        if idx >= len(self.session_display_items):
             return
-        chosen = self.sessions[idx]
+        target_profile, chosen = self.session_display_items[idx]
+        target_pid = target_profile.get("id")
+
+        if target_pid != self.active_profile.get("id"):
+            self._save_current_session()
+            self.pending_actions = None
+            self.btn_apply_pg.pack_forget()
+            self._apply_profile_paths(target_profile)
+            self.profile_var.set(target_profile.get("name", "Standard"))
+            self._load_sessions_from_disk()
+            matched = next((s for s in self.sessions if s.get("id") == chosen.get("id")), None)
+            if matched:
+                self.current_session = matched
+                self.history = matched.setdefault("messages", [])
+            self._refresh_session_list()
+            self._render_current_session()
+            self._update_status()
+            return
+
         if self.current_session and chosen["id"] == self.current_session["id"]:
             return
         self.current_session = chosen
@@ -492,6 +603,7 @@ class NextycheHUD:
         if not new_title:
             return
         self.current_session["title"] = new_title
+        self.current_session["manual_title"] = True
         self._save_current_session()
         self._refresh_session_list()
         self._update_status()
@@ -523,7 +635,7 @@ class NextycheHUD:
             self.sidebar_visible = False
             self.btn_toggle_sidebar.config(bg=self.bg_panel, fg=self.fg_text)
         else:
-            self.paned.add(self.sidebar_pane, before=self.chat_pane, minsize=180, width=230)
+            self.paned.add(self.sidebar_pane, before=self.chat_pane, minsize=200, width=250)
             self.sidebar_visible = True
             self.btn_toggle_sidebar.config(bg="#1e293b", fg=self.accent)
 
@@ -733,7 +845,7 @@ class NextycheHUD:
 
         # Linke Spalte: Chat-Sidebar
         self.sidebar_pane = tk.Frame(self.paned, bg=self.bg_sidebar)
-        self.paned.add(self.sidebar_pane, minsize=180, width=230)
+        self.paned.add(self.sidebar_pane, minsize=200, width=250)
 
         sb_header = tk.Frame(self.sidebar_pane, bg="#121821", padx=8, pady=6)
         sb_header.pack(fill=tk.X)
@@ -745,6 +857,49 @@ class NextycheHUD:
             fg=self.accent,
             bg="#121821",
         ).pack(side=tk.LEFT)
+
+        # Profilübergreifendes Live-Suchfeld (pady in .pack(), nicht in tk.Frame!)
+        search_frame = tk.Frame(self.sidebar_pane, bg=self.bg_sidebar, padx=8)
+        search_frame.pack(fill=tk.X, pady=(8, 0))
+
+        self.search_var = tk.StringVar()
+        search_entry = tk.Entry(
+            search_frame,
+            textvariable=self.search_var,
+            font=("DejaVu Sans", 9),
+            bg=self.bg_input,
+            fg=self.fg_text,
+            insertbackground=self.fg_text,
+            relief=tk.FLAT,
+            bd=5,
+        )
+        search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        search_entry.bind("<KeyRelease>", lambda _e: self._refresh_session_list())
+
+        tk.Button(
+            search_frame,
+            text="×",
+            font=("DejaVu Sans", 9, "bold"),
+            bg=self.bg_panel,
+            fg=self.fg_muted,
+            activebackground=self.danger,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            padx=6,
+            pady=2,
+            cursor="hand2",
+            bd=0,
+            command=self.clear_search,
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        tk.Label(
+            self.sidebar_pane,
+            text="Suche über alle Profile",
+            font=("DejaVu Sans", 7),
+            fg=self.fg_muted,
+            bg=self.bg_sidebar,
+            anchor="w",
+        ).pack(fill=tk.X, padx=10, pady=(2, 0))
 
         tk.Button(
             self.sidebar_pane,
@@ -813,7 +968,7 @@ class NextycheHUD:
 
         # Mittlere Spalte: Aktiver Chat
         self.chat_pane = tk.Frame(self.paned, bg=self.bg_main)
-        self.paned.add(self.chat_pane, minsize=400, width=670)
+        self.paned.add(self.chat_pane, minsize=400, width=650)
 
         self.chat_box = scrolledtext.ScrolledText(
             self.chat_pane,
@@ -1228,7 +1383,7 @@ class NextycheHUD:
         pname = self.active_profile.get("name", "Standard")
         if not self.history:
             self._append_text(
-                f"System: {self.brand} | {self.project} v{self.version} bereit (Profil: {pname} | Live-Datum & Stop-Funktion aktiv).\n\n",
+                f"System: {self.brand} | {self.project} v{self.version} bereit (Profil: {pname} | Live-Datum, Stop & Suche aktiv).\n\n",
                 "sys_msg",
             )
             self.clear_code_panel()
@@ -1274,8 +1429,9 @@ class NextycheHUD:
             anchor="w",
         ).pack(fill=tk.X)
 
-        add_frame = tk.Frame(win, bg=self.bg_main, padx=12, pady=(0, 8))
-        add_frame.pack(fill=tk.X)
+        # pady in .pack(), nicht in tk.Frame!
+        add_frame = tk.Frame(win, bg=self.bg_main, padx=12)
+        add_frame.pack(fill=tk.X, pady=(0, 8))
 
         new_fact_entry = tk.Entry(
             add_frame,
@@ -1917,6 +2073,57 @@ class NextycheHUD:
         self._save_current_session()
         self.root.after(0, self._finish_generation, True, full_reply, False)
 
+    def _start_auto_title_generation(self, profile, session, user_text, assistant_text):
+        session_id = session.get("id")
+        sessions_dir = self._get_profile_sessions_dir(profile)
+
+        def worker():
+            snippet_user = user_text.strip()[:300]
+            snippet_ai = assistant_text.strip()[:300]
+            payload = {
+                "model": self.model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Erstelle einen sehr kurzen, prägnanten Chat-Titel (maximal 4 Wörter) "
+                            "ausnahmslos auf Deutsch. Keine Anführungszeichen, kein Punkt am Ende, "
+                            "keine Einleitung – gib ausschließlich den Titel aus."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"Frage:\n{snippet_user}\n\nAntwort:\n{snippet_ai}",
+                    },
+                ],
+                "stream": False,
+                "options": {"temperature": 0.2, "num_predict": 24},
+            }
+            try:
+                resp = requests.post(self.api_url, json=payload, timeout=30)
+                resp.raise_for_status()
+                raw = resp.json().get("message", {}).get("content", "")
+                new_title = clean_ai_title(raw)
+                if not new_title:
+                    return
+                sess_path = self._session_path(session_id, sessions_dir=sessions_dir)
+                disk_data = load_json(sess_path, None)
+                if not isinstance(disk_data, dict) or disk_data.get("manual_title"):
+                    return
+                disk_data["title"] = new_title
+                disk_data["ai_titled"] = True
+                save_json(sess_path, disk_data)
+
+                if self.current_session and self.current_session.get("id") == session_id:
+                    if not self.current_session.get("manual_title"):
+                        self.current_session["title"] = new_title
+                        self.current_session["ai_titled"] = True
+                self.root.after(0, self._refresh_session_list)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _finish_generation(self, success, full_reply, aborted=False):
         self._append_text("\n\n", "body")
         if success and full_reply and not aborted:
@@ -1937,6 +2144,21 @@ class NextycheHUD:
                 lang, extracted_code = extract_code_blocks(full_reply)
                 if extracted_code:
                     self.set_code_panel(extracted_code, lang)
+
+            if (
+                self.current_session
+                and not self.current_session.get("ai_titled")
+                and not self.current_session.get("manual_title")
+                and len(self.history) >= 2
+            ):
+                first_user = next((m.get("content", "") for m in self.history if m.get("role") == "user"), "")
+                if first_user:
+                    self._start_auto_title_generation(
+                        self.active_profile,
+                        self.current_session,
+                        first_user,
+                        full_reply,
+                    )
 
         self._set_generating_ui(False)
         self._refresh_session_list()
