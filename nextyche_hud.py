@@ -1,4 +1,5 @@
 import datetime
+import html
 import json
 import os
 import platform
@@ -49,9 +50,44 @@ PLAYGROUND_SYSTEM_PROMPT = (
     "erstellt oder geändert werden sollen."
 )
 
+DEFAULT_PROFILES = [
+    {
+        "id": "default",
+        "name": "Standard",
+        "system_prompt": (
+            "Antworte präzise, direkt und auf Deutsch. Wiederhole keinen Code ohne Grund "
+            "und gib Beispiele nur, wenn danach gefragt wird."
+        ),
+    },
+    {
+        "id": "coding",
+        "name": "Coding",
+        "system_prompt": (
+            "Du bist ein erfahrener Softwareentwickler. Antworte kompakt auf Deutsch, "
+            "liefere lauffähigen Code ohne unnötige Fülltexte und vermeide Wiederholungen."
+        ),
+    },
+    {
+        "id": "research",
+        "name": "Recherche",
+        "system_prompt": (
+            "Du bist ein sachlicher Recherche-Assistent. Fasse Informationen strukturiert "
+            "und kurz auf Deutsch zusammen. Wenn Websuche-Ergebnisse im Kontext stehen, nutze "
+            "primär diese und erfinde keine fehlenden Fakten."
+        ),
+    },
+]
+
 
 def now_iso():
     return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def now_human():
+    weekdays = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+    now = datetime.datetime.now()
+    wd = weekdays[now.weekday()]
+    return f"{wd}, {now.strftime('%d.%m.%Y, %H:%M Uhr')}"
 
 
 def new_session_id():
@@ -80,6 +116,7 @@ def load_json(path, default):
 
 def save_json(path, data):
     full_path = path if os.path.isabs(path) else os.path.join(BASE_DIR, path)
+    os.makedirs(os.path.dirname(full_path), exist_ok=True)
     with open(full_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
@@ -111,6 +148,52 @@ def open_in_file_manager(target_path):
     else:
         folder = abs_target if os.path.isdir(abs_target) else os.path.dirname(abs_target)
         subprocess.Popen(["xdg-open", folder])
+
+
+def _strip_tags(raw_html):
+    text = re.sub(r"<[^>]+>", " ", raw_html)
+    text = html.unescape(text)
+    return " ".join(text.split())
+
+
+def web_search_ddg(query, max_results=4, timeout=10):
+    """Einfache Websuche über DuckDuckGo HTML ohne API-Key."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+        )
+    }
+    resp = requests.post(
+        "https://html.duckduckgo.com/html/",
+        data={"q": query},
+        headers=headers,
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    page = resp.text
+
+    title_matches = re.findall(
+        r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+        page,
+        re.DOTALL,
+    )
+    snippet_matches = re.findall(
+        r'<a[^>]+class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>|'
+        r'<div[^>]+class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</div>',
+        page,
+        re.DOTALL,
+    )
+
+    results = []
+    for i, (href, raw_title) in enumerate(title_matches[:max_results]):
+        title = _strip_tags(raw_title)
+        snippet = ""
+        if i < len(snippet_matches):
+            raw_snip = snippet_matches[i][0] or snippet_matches[i][1]
+            snippet = _strip_tags(raw_snip)
+        results.append({"title": title, "url": href, "snippet": snippet})
+    return results
 
 
 def read_workspace_file(filepath, max_chars):
@@ -186,34 +269,47 @@ class NextycheHUD:
         self.cfg = load_json("config.json", {})
         self.brand = self.cfg.get("brand", "nextfield")
         self.project = self.cfg.get("project", "nextyche")
-        self.version = self.cfg.get("version", "0.7.0")
+        self.version = self.cfg.get("version", "0.8.0")
         self.logo_file = self.cfg.get("logo_file", "Logo_N.png")
         self.api_url = self.cfg.get("api_url", "http://localhost:11434/api/chat")
         self.model = self.cfg.get("model", "nextyche")
-        self.mem_file = self.cfg.get("memory_file", "memory.json")
-        self.hist_file = self.cfg.get("history_file", "history.json")
-        self.sessions_dir = self.cfg.get("sessions_dir", "sessions")
+        self.repeat_penalty = float(self.cfg.get("repeat_penalty", 1.15))
+        self.web_max_results = int(self.cfg.get("web_search_max_results", 4))
+
+        self.root_mem_file = self.cfg.get("memory_file", "memory.json")
+        self.root_hist_file = self.cfg.get("history_file", "history.json")
+        self.root_sessions_dir = self.cfg.get("sessions_dir", "sessions")
+        self.profiles_dir = self.cfg.get("profiles_dir", "profiles")
         self.workspace_dir = self.cfg.get("workspace_dir", "workspace")
         self.playground_dir = self.cfg.get("playground_dir", "playground")
         self.playground_auto = bool(self.cfg.get("playground_auto_apply", True))
         self.max_hist = self.cfg.get("max_history_messages", 30)
         self.max_file_chars = self.cfg.get("max_file_chars", 12000)
 
+        self.profiles = self.cfg.get("profiles", DEFAULT_PROFILES) or DEFAULT_PROFILES
+        self.active_profile = self.profiles[0]
+
         self.workspace_abs = self.workspace_dir if os.path.isabs(self.workspace_dir) else os.path.join(BASE_DIR, self.workspace_dir)
         self.playground_abs = self.playground_dir if os.path.isabs(self.playground_dir) else os.path.join(BASE_DIR, self.playground_dir)
-        self.sessions_abs = self.sessions_dir if os.path.isabs(self.sessions_dir) else os.path.join(BASE_DIR, self.sessions_dir)
+        self.profiles_abs = self.profiles_dir if os.path.isabs(self.profiles_dir) else os.path.join(BASE_DIR, self.profiles_dir)
         os.makedirs(self.workspace_abs, exist_ok=True)
         os.makedirs(self.playground_abs, exist_ok=True)
-        os.makedirs(self.sessions_abs, exist_ok=True)
+        os.makedirs(self.profiles_abs, exist_ok=True)
 
-        self.memories = load_json(self.mem_file, [])
+        self.mem_file = ""
+        self.hist_file = ""
+        self.sessions_abs = ""
+        self.memories = []
         self.sessions = []
         self.current_session = None
         self.history = []
-        self.sidebar_visible = True
 
-        self.remember_mode = False
+        self.sidebar_visible = True
+        self.web_enabled = False
+        self.include_code_enabled = False
         self.is_generating = False
+        self.stop_event = threading.Event()
+        self.active_response = None
         self.logo_img = None
         self.pending_actions = None
 
@@ -236,11 +332,47 @@ class NextycheHUD:
         self.root.minsize(1050, 620)
         self.root.configure(bg=self.bg_main)
 
+        self._apply_profile_paths(self.active_profile)
         self._load_sessions_from_disk()
         self._load_logo()
         self._build_ui()
         self._refresh_session_list()
         self._render_current_session()
+
+    def _apply_profile_paths(self, profile):
+        self.active_profile = profile
+        pid = profile.get("id", "default")
+        if pid == "default":
+            self.mem_file = self.root_mem_file
+            self.hist_file = self.root_hist_file
+            self.sessions_abs = (
+                self.root_sessions_dir
+                if os.path.isabs(self.root_sessions_dir)
+                else os.path.join(BASE_DIR, self.root_sessions_dir)
+            )
+        else:
+            pdir = os.path.join(self.profiles_abs, pid)
+            self.mem_file = os.path.join(pdir, "memory.json")
+            self.hist_file = os.path.join(pdir, "history.json")
+            self.sessions_abs = os.path.join(pdir, "sessions")
+        os.makedirs(self.sessions_abs, exist_ok=True)
+        self.memories = load_json(self.mem_file, [])
+
+    def switch_profile_by_name(self, selected_name):
+        if self.is_generating:
+            self.profile_var.set(self.active_profile.get("name", "Standard"))
+            return
+        target = next((p for p in self.profiles if p.get("name") == selected_name), None)
+        if not target or target.get("id") == self.active_profile.get("id"):
+            return
+        self._save_current_session()
+        self.pending_actions = None
+        self.btn_apply_pg.pack_forget()
+        self._apply_profile_paths(target)
+        self._load_sessions_from_disk()
+        self._refresh_session_list()
+        self._render_current_session()
+        self._update_status()
 
     def _session_path(self, session_id):
         return os.path.join(self.sessions_abs, f"{session_id}.json")
@@ -284,8 +416,8 @@ class NextycheHUD:
         self.current_session["updated_at"] = now_iso()
         self.current_session["messages"] = self.history
         save_json(self._session_path(self.current_session["id"]), self.current_session)
-        # Parallel kompatibel halten für die CLI (nextyche.py)
-        save_json(self.hist_file, self.history)
+        if self.active_profile.get("id") == "default":
+            save_json(self.hist_file, self.history)
         self.sessions.sort(key=lambda s: s.get("updated_at", ""), reverse=True)
 
     def _refresh_session_list(self):
@@ -416,6 +548,7 @@ class NextycheHUD:
             self.logo_img = None
 
     def _build_ui(self):
+        # --- Header mit Branding & Profil-Dropdown ---
         header = tk.Frame(self.root, bg=self.bg_panel, padx=14, pady=10)
         header.pack(fill=tk.X)
 
@@ -449,6 +582,37 @@ class NextycheHUD:
             bg=self.bg_panel,
         ).pack(side=tk.LEFT)
 
+        profile_names = [p.get("name", p.get("id", "Profil")) for p in self.profiles]
+        self.profile_var = tk.StringVar(value=self.active_profile.get("name", "Standard"))
+        tk.Label(
+            brand_frame,
+            text="   Profil:",
+            font=("DejaVu Sans", 9),
+            fg=self.fg_muted,
+            bg=self.bg_panel,
+        ).pack(side=tk.LEFT, padx=(10, 4))
+
+        profile_menu = tk.OptionMenu(
+            brand_frame,
+            self.profile_var,
+            *profile_names,
+            command=self.switch_profile_by_name,
+        )
+        profile_menu.config(
+            font=("DejaVu Sans", 9, "bold"),
+            bg="#1e293b",
+            fg=self.accent,
+            activebackground=self.accent,
+            activeforeground="#000000",
+            relief=tk.FLAT,
+            highlightthickness=0,
+            bd=0,
+            padx=8,
+            pady=3,
+        )
+        profile_menu["menu"].config(bg=self.bg_panel, fg=self.fg_text)
+        profile_menu.pack(side=tk.LEFT)
+
         self.status_label = tk.Label(
             header,
             text="",
@@ -458,13 +622,14 @@ class NextycheHUD:
         )
         self.status_label.pack(side=tk.RIGHT)
 
+        # --- Verschlankte Toolbar (4 Buttons + 1 Menü) ---
         toolbar = tk.Frame(self.root, bg=self.bg_main, padx=14, pady=8)
         toolbar.pack(fill=tk.X)
 
         btn_style = {
             "font": ("DejaVu Sans", 9, "bold"),
             "relief": tk.FLAT,
-            "padx": 10,
+            "padx": 12,
             "pady": 6,
             "cursor": "hand2",
             "bd": 0,
@@ -481,18 +646,6 @@ class NextycheHUD:
             **btn_style,
         )
         self.btn_toggle_sidebar.pack(side=tk.LEFT, padx=(0, 6))
-
-        self.btn_remember = tk.Button(
-            toolbar,
-            text="Erinnere dich",
-            bg=self.bg_panel,
-            fg=self.fg_text,
-            activebackground=self.accent_warn,
-            activeforeground="#000000",
-            command=self.toggle_remember_mode,
-            **btn_style,
-        )
-        self.btn_remember.pack(side=tk.LEFT, padx=(0, 6))
 
         self.btn_memories = tk.Button(
             toolbar,
@@ -530,15 +683,7 @@ class NextycheHUD:
         )
         self.btn_playground.pack(side=tk.LEFT, padx=(0, 6))
 
-        self.btn_pg_mode = tk.Button(
-            toolbar,
-            text="",
-            command=self.toggle_playground_mode,
-            **btn_style,
-        )
-        self.btn_pg_mode.pack(side=tk.LEFT, padx=(0, 6))
-        self._refresh_pg_mode_button()
-
+        # Erscheint nur im Bestätigungs-Modus, wenn Änderungen anstehen
         self.btn_apply_pg = tk.Button(
             toolbar,
             text="Änderungen anwenden",
@@ -550,42 +695,32 @@ class NextycheHUD:
             **btn_style,
         )
 
-        self.btn_copy_chat = tk.Button(
+        # Aktionen-Menü (rechts)
+        actions_mb = tk.Menubutton(
             toolbar,
-            text="Chat kopieren",
-            bg=self.bg_panel,
-            fg=self.fg_text,
-            activebackground=self.accent_green,
-            activeforeground="#000000",
-            command=self.copy_all_chat,
-            **btn_style,
-        )
-        self.btn_copy_chat.pack(side=tk.LEFT, padx=(0, 6))
-
-        self.btn_reset = tk.Button(
-            toolbar,
-            text="Verlauf löschen",
+            text="Aktionen ▾",
             bg=self.bg_panel,
             fg=self.fg_text,
             activebackground="#334155",
             activeforeground=self.fg_text,
-            command=self.reset_history,
+            direction="below",
             **btn_style,
         )
-        self.btn_reset.pack(side=tk.LEFT, padx=(0, 6))
-
-        self.btn_exit = tk.Button(
-            toolbar,
-            text="Beenden",
-            bg="#2b1619",
-            fg="#fca5a5",
-            activebackground=self.danger,
-            activeforeground="#ffffff",
-            command=self.exit_app,
-            **btn_style,
+        actions_menu = tk.Menu(
+            actions_mb,
+            tearoff=0,
+            bg=self.bg_panel,
+            fg=self.fg_text,
+            activebackground=self.accent,
+            activeforeground="#000000",
+            font=("DejaVu Sans", 9),
         )
-        self.btn_exit.pack(side=tk.RIGHT)
+        actions_menu.add_command(label="Chat kopieren", command=self.copy_all_chat)
+        actions_menu.add_command(label="Verlauf löschen", command=self.reset_history)
+        actions_mb.config(menu=actions_menu)
+        actions_mb.pack(side=tk.RIGHT)
 
+        # --- 3-Spalten-Layout ---
         self.paned = tk.PanedWindow(
             self.root,
             orient=tk.HORIZONTAL,
@@ -596,7 +731,7 @@ class NextycheHUD:
         )
         self.paned.pack(fill=tk.BOTH, expand=True, padx=14, pady=(2, 4))
 
-        # --- Linke Spalte: Chat-Sidebar ---
+        # Linke Spalte: Chat-Sidebar
         self.sidebar_pane = tk.Frame(self.paned, bg=self.bg_sidebar)
         self.paned.add(self.sidebar_pane, minsize=180, width=230)
 
@@ -676,7 +811,7 @@ class NextycheHUD:
             **sb_btn,
         ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
 
-        # --- Mittlere Spalte: Aktiver Chat ---
+        # Mittlere Spalte: Aktiver Chat
         self.chat_pane = tk.Frame(self.paned, bg=self.bg_main)
         self.paned.add(self.chat_pane, minsize=400, width=670)
 
@@ -700,7 +835,7 @@ class NextycheHUD:
         self.chat_box.tag_config("pg_msg", foreground="#c084fc", font=("DejaVu Sans Mono", 9, "bold"))
         self.chat_box.tag_config("body", foreground=self.fg_text, font=("DejaVu Sans", 11))
 
-        # --- Rechte Spalte: CODE-STUDIO ---
+        # Rechte Spalte: CODE-STUDIO
         right_pane = tk.Frame(self.paned, bg=self.bg_code)
         self.paned.add(right_pane, minsize=360, width=540)
 
@@ -837,19 +972,42 @@ class NextycheHUD:
         self.code_box.bind("<<Paste>>", lambda _: self.root.after(10, self._on_code_modified))
         self._update_line_numbers()
 
-        self.mode_banner = tk.Label(
-            self.root,
-            text="",
-            font=("DejaVu Sans", 9, "bold"),
-            fg=self.accent_warn,
-            bg=self.bg_main,
-            anchor="w",
-            padx=16,
-        )
-        self.mode_banner.pack(fill=tk.X)
-
+        # --- Kompakte Eingabeleiste unten (Web-Toggle | Code-Toggle | Input | Senden/Stop) ---
         input_frame = tk.Frame(self.root, bg=self.bg_main, padx=14, pady=10)
         input_frame.pack(fill=tk.X)
+
+        toggle_style = {
+            "font": ("DejaVu Sans", 9, "bold"),
+            "relief": tk.FLAT,
+            "padx": 10,
+            "pady": 9,
+            "cursor": "hand2",
+            "bd": 0,
+        }
+
+        self.btn_web_toggle = tk.Button(
+            input_frame,
+            text="Web",
+            bg=self.bg_panel,
+            fg=self.fg_muted,
+            activebackground=self.accent_green,
+            activeforeground="#000000",
+            command=self.toggle_web_mode,
+            **toggle_style,
+        )
+        self.btn_web_toggle.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.btn_code_toggle = tk.Button(
+            input_frame,
+            text="Code",
+            bg=self.bg_panel,
+            fg=self.fg_muted,
+            activebackground=self.accent,
+            activeforeground="#000000",
+            command=self.toggle_code_mode,
+            **toggle_style,
+        )
+        self.btn_code_toggle.pack(side=tk.LEFT, padx=(0, 8))
 
         self.input_entry = tk.Entry(
             input_frame,
@@ -861,24 +1019,8 @@ class NextycheHUD:
             bd=8,
         )
         self.input_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        self.input_entry.bind("<Return>", self.on_send)
+        self.input_entry.bind("<Return>", self.on_send_or_stop)
         self.input_entry.focus_set()
-
-        self.btn_send_with_code = tk.Button(
-            input_frame,
-            text="Mit Code senden",
-            font=("DejaVu Sans", 9, "bold"),
-            bg="#1e293b",
-            fg=self.accent,
-            activebackground="#334155",
-            activeforeground="#ffffff",
-            relief=tk.FLAT,
-            padx=12,
-            pady=9,
-            cursor="hand2",
-            command=self.on_send_with_code,
-        )
-        self.btn_send_with_code.pack(side=tk.RIGHT, padx=(0, 8))
 
         self.btn_send = tk.Button(
             input_frame,
@@ -889,38 +1031,47 @@ class NextycheHUD:
             activebackground="#38bdf8",
             activeforeground="#000000",
             relief=tk.FLAT,
-            padx=18,
+            padx=20,
             pady=8,
             cursor="hand2",
-            command=self.on_send,
+            command=self.on_send_or_stop,
         )
         self.btn_send.pack(side=tk.RIGHT)
 
         self._update_status()
 
-    def _refresh_pg_mode_button(self):
-        if self.playground_auto:
-            self.btn_pg_mode.config(
-                text="PG: AUTO",
-                bg="#271a38",
-                fg="#d8b4fe",
-                activebackground=self.accent_purple,
+    def toggle_web_mode(self):
+        self.web_enabled = not self.web_enabled
+        if self.web_enabled:
+            self.btn_web_toggle.config(bg="#113328", fg=self.accent_green, text="Web ✓")
+        else:
+            self.btn_web_toggle.config(bg=self.bg_panel, fg=self.fg_muted, text="Web")
+
+    def toggle_code_mode(self):
+        self.include_code_enabled = not self.include_code_enabled
+        if self.include_code_enabled:
+            self.btn_code_toggle.config(bg="#102a3a", fg=self.accent, text="Code ✓")
+        else:
+            self.btn_code_toggle.config(bg=self.bg_panel, fg=self.fg_muted, text="Code")
+
+    def _set_generating_ui(self, generating):
+        self.is_generating = generating
+        if generating:
+            self.btn_send.config(
+                text="Stop",
+                bg=self.danger,
+                fg="#ffffff",
+                activebackground="#f87171",
                 activeforeground="#ffffff",
             )
         else:
-            self.btn_pg_mode.config(
-                text="PG: BESTÄTIGEN",
-                bg=self.bg_panel,
-                fg=self.fg_muted,
-                activebackground="#334155",
-                activeforeground=self.fg_text,
+            self.btn_send.config(
+                text="Senden",
+                bg=self.accent,
+                fg="#000000",
+                activebackground="#38bdf8",
+                activeforeground="#000000",
             )
-
-    def toggle_playground_mode(self):
-        self.playground_auto = not self.playground_auto
-        self._refresh_pg_mode_button()
-        mode_text = "AUTO (erstellt Ordner & Dateien direkt)" if self.playground_auto else "BESTÄTIGEN (wartet auf Klick auf 'Änderungen anwenden')"
-        self._append_text(f"System: Playground-Modus gewechselt -> {mode_text}\n\n", "sys_msg")
 
     def _setup_syntax_tags(self):
         self.code_box.tag_config("tok_keyword", foreground="#c586c0")
@@ -1055,13 +1206,12 @@ class NextycheHUD:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
-        self.btn_copy_chat.config(text="Chat kopiert!", bg=self.accent_green, fg="#000000")
-        self.root.after(1400, lambda: self.btn_copy_chat.config(text="Chat kopieren", bg=self.bg_panel, fg=self.fg_text))
+        self._append_text("System: Gesamter Chatverlauf in die Zwischenablage kopiert.\n\n", "sys_msg")
 
     def _update_status(self):
-        chat_title = self.current_session.get("title", "Neuer Chat") if self.current_session else "-"
+        pname = self.active_profile.get("name", "Standard")
         self.status_label.config(
-            text=f"Modell: {self.model}  |  Chat: {chat_title} ({len(self.history)})  |  Chats: {len(self.sessions)}  |  Fakten: {len(self.memories)}"
+            text=f"Modell: {self.model}  |  Profil: {pname}  |  Chats: {len(self.sessions)}  |  Fakten: {len(self.memories)}"
         )
 
     def _append_text(self, text, tag="body"):
@@ -1075,9 +1225,10 @@ class NextycheHUD:
         self.chat_box.delete("1.0", tk.END)
         self.chat_box.config(state=tk.DISABLED)
 
+        pname = self.active_profile.get("name", "Standard")
         if not self.history:
             self._append_text(
-                f"System: {self.brand} | {self.project} v{self.version} bereit (Multi-Session & Playground-Sandbox aktiv).\n\n",
+                f"System: {self.brand} | {self.project} v{self.version} bereit (Profil: {pname} | Live-Datum & Stop-Funktion aktiv).\n\n",
                 "sys_msg",
             )
             self.clear_code_panel()
@@ -1090,7 +1241,8 @@ class NextycheHUD:
             if role == "user":
                 self._append_text("Du:\n", "user_label")
                 display_text = "[Dokument / Projektstruktur in den Kontext geladen]" if (
-                    content.startswith("Ich habe dir die Datei '") or content.startswith("Hier ist die aktuelle Verzeichnisstruktur von playground/:")
+                    content.startswith("Ich habe dir die Datei '")
+                    or content.startswith("Hier ist die aktuelle Verzeichnisstruktur von playground/:")
                 ) else content
                 self._append_text(f"{display_text}\n\n", "body")
             elif role == "assistant":
@@ -1104,25 +1256,16 @@ class NextycheHUD:
         else:
             self.clear_code_panel()
 
-    def toggle_remember_mode(self):
-        self.remember_mode = not self.remember_mode
-        if self.remember_mode:
-            self.btn_remember.config(bg=self.accent_warn, fg="#000000", text="Erinnere dich [AKTIV]")
-            self.mode_banner.config(text="MERK-MODUS AKTIV: Gib den Fakt ein und drücke Enter (erneuter Klick bricht ab).")
-        else:
-            self.btn_remember.config(bg=self.bg_panel, fg=self.fg_text, text="Erinnere dich")
-            self.mode_banner.config(text="")
-        self.input_entry.focus_set()
-
     def open_memories_window(self):
+        pname = self.active_profile.get("name", "Standard")
         win = tk.Toplevel(self.root)
-        win.title("Dauerhaftes Gedächtnis (memory.json)")
-        win.geometry("620x420")
+        win.title(f"Gedächtnis – Profil: {pname}")
+        win.geometry("620x460")
         win.configure(bg=self.bg_main)
 
         tk.Label(
             win,
-            text="Gespeicherte Fakten (bleiben dauerhaft erhalten):",
+            text=f"Dauerhafte Fakten im Profil „{pname}“:",
             font=("DejaVu Sans", 10, "bold"),
             fg=self.accent,
             bg=self.bg_main,
@@ -1130,6 +1273,20 @@ class NextycheHUD:
             padx=12,
             anchor="w",
         ).pack(fill=tk.X)
+
+        add_frame = tk.Frame(win, bg=self.bg_main, padx=12, pady=(0, 8))
+        add_frame.pack(fill=tk.X)
+
+        new_fact_entry = tk.Entry(
+            add_frame,
+            font=("DejaVu Sans", 10),
+            bg=self.bg_input,
+            fg=self.fg_text,
+            insertbackground=self.fg_text,
+            relief=tk.FLAT,
+            bd=6,
+        )
+        new_fact_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
 
         listbox = tk.Listbox(
             win,
@@ -1151,6 +1308,17 @@ class NextycheHUD:
                 for idx, m in enumerate(self.memories, start=1):
                     listbox.insert(tk.END, f"{idx}. {m}")
 
+        def add_fact(_event=None):
+            fact = new_fact_entry.get().strip()
+            if not fact:
+                return
+            self.memories.append(fact)
+            save_json(self.mem_file, self.memories)
+            new_fact_entry.delete(0, tk.END)
+            self._update_status()
+            refresh_list()
+            self._append_text(f"System: Fakt gespeichert (#{len(self.memories)}) -> {fact}\n\n", "sys_msg")
+
         def delete_selected():
             sel = listbox.curselection()
             if not sel or not self.memories:
@@ -1161,6 +1329,21 @@ class NextycheHUD:
             self._update_status()
             refresh_list()
             self._append_text(f"System: Fakt gelöscht -> {removed}\n\n", "sys_msg")
+
+        tk.Button(
+            add_frame,
+            text="+ Fakt",
+            font=("DejaVu Sans", 9, "bold"),
+            bg=self.accent_warn,
+            fg="#000000",
+            relief=tk.FLAT,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            command=add_fact,
+        ).pack(side=tk.RIGHT)
+        new_fact_entry.bind("<Return>", add_fact)
+        new_fact_entry.focus_set()
 
         refresh_list()
 
@@ -1176,6 +1359,7 @@ class NextycheHUD:
             relief=tk.FLAT,
             padx=10,
             pady=5,
+            cursor="hand2",
             command=delete_selected,
         ).pack(side=tk.LEFT)
 
@@ -1188,6 +1372,7 @@ class NextycheHUD:
             relief=tk.FLAT,
             padx=12,
             pady=5,
+            cursor="hand2",
             command=win.destroy,
         ).pack(side=tk.RIGHT)
 
@@ -1259,6 +1444,7 @@ class NextycheHUD:
             relief=tk.FLAT,
             padx=12,
             pady=5,
+            cursor="hand2",
             command=load_selected_file,
         ).pack(side=tk.LEFT)
 
@@ -1271,6 +1457,7 @@ class NextycheHUD:
             relief=tk.FLAT,
             padx=12,
             pady=5,
+            cursor="hand2",
             command=win.destroy,
         ).pack(side=tk.RIGHT)
 
@@ -1290,19 +1477,43 @@ class NextycheHUD:
     def open_playground_window(self):
         win = tk.Toplevel(self.root)
         win.title(f"Playground Sandbox (./{self.playground_dir}/)")
-        win.geometry("720x460")
+        win.geometry("740x480")
         win.configure(bg=self.bg_main)
 
+        top_bar = tk.Frame(win, bg=self.bg_main, padx=12, pady=8)
+        top_bar.pack(fill=tk.X)
+
         tk.Label(
-            win,
+            top_bar,
             text=f"Von {self.project} verwaltete Ordner & Dateien in ./{self.playground_dir}/:",
             font=("DejaVu Sans", 10, "bold"),
             fg=self.accent_purple,
             bg=self.bg_main,
-            pady=10,
-            padx=12,
-            anchor="w",
-        ).pack(fill=tk.X)
+        ).pack(side=tk.LEFT)
+
+        auto_var = tk.BooleanVar(value=self.playground_auto)
+
+        def on_toggle_auto():
+            self.playground_auto = auto_var.get()
+            mode_text = (
+                "AUTO (erstellt Ordner & Dateien direkt)"
+                if self.playground_auto
+                else "BESTÄTIGEN (wartet auf Klick auf 'Änderungen anwenden')"
+            )
+            self._append_text(f"System: Playground-Modus gewechselt -> {mode_text}\n\n", "sys_msg")
+
+        tk.Checkbutton(
+            top_bar,
+            text="Änderungen direkt ausführen (AUTO)",
+            variable=auto_var,
+            command=on_toggle_auto,
+            bg=self.bg_main,
+            fg=self.fg_text,
+            selectcolor=self.bg_panel,
+            activebackground=self.bg_main,
+            activeforeground=self.accent_purple,
+            font=("DejaVu Sans", 9),
+        ).pack(side=tk.RIGHT)
 
         listbox = tk.Listbox(
             win,
@@ -1520,66 +1731,86 @@ class NextycheHUD:
         self._refresh_session_list()
         self._update_status()
         self._render_current_session()
-        self._append_text("System: Verlauf dieses Chats gelöscht (andere Chats & dauerhafte Fakten bleiben erhalten).\n\n", "sys_msg")
+        self._append_text(
+            "System: Verlauf dieses Chats gelöscht (andere Chats & dauerhafte Fakten bleiben erhalten).\n\n",
+            "sys_msg",
+        )
 
     def exit_app(self):
+        self.stop_event.set()
+        if self.active_response is not None:
+            try:
+                self.active_response.close()
+            except Exception:
+                pass
         save_json(self.mem_file, self.memories)
         self._save_current_session()
         self.root.destroy()
 
-    def on_send(self, _event=None):
-        text = self.input_entry.get().strip()
-        if not text:
+    def stop_generation(self):
+        if not self.is_generating:
             return
-        self.input_entry.delete(0, tk.END)
+        self.stop_event.set()
+        if self.active_response is not None:
+            try:
+                self.active_response.close()
+            except Exception:
+                pass
 
-        if self.remember_mode:
-            self.memories.append(text)
-            save_json(self.mem_file, self.memories)
-            self._update_status()
-            self._append_text(f"System: Gespeichert (#{len(self.memories)}) -> {text}\n\n", "sys_msg")
-            self.toggle_remember_mode()
-            return
-
+    def on_send_or_stop(self, _event=None):
         if self.is_generating:
-            return
-
-        self._send_prompt(text, show_in_chat=True)
-
-    def on_send_with_code(self):
-        if self.is_generating:
-            return
-        code_text = self.code_box.get("1.0", "end-1c").strip()
-        if not code_text:
-            self._append_text("System: Im Code-Studio rechts steht aktuell kein Code zum Senden.\n\n", "sys_msg")
+            self.stop_generation()
             return
 
         question = self.input_entry.get().strip()
-        self.input_entry.delete(0, tk.END)
-        lang = self.code_lang_var.get()
-        lang_tag = "" if lang == "auto" else lang
+        if not question and not self.include_code_enabled:
+            return
 
-        if question:
-            combined = f"{question}\n\n```{lang_tag}\n{code_text}\n```"
+        use_web = self.web_enabled
+        use_code = self.include_code_enabled
+
+        if use_code:
+            code_text = self.code_box.get("1.0", "end-1c").strip()
+            if not code_text:
+                self._append_text("System: Im Code-Studio rechts steht aktuell kein Code.\n\n", "sys_msg")
+                return
+            lang = self.code_lang_var.get()
+            lang_tag = "" if lang == "auto" else lang
+            if question:
+                prompt_text = f"{question}\n\n```{lang_tag}\n{code_text}\n```"
+            else:
+                prompt_text = f"Bitte analysiere und erkläre folgenden Code:\n\n```{lang_tag}\n{code_text}\n```"
         else:
-            combined = f"Bitte analysiere und erkläre folgenden Code:\n\n```{lang_tag}\n{code_text}\n```"
+            prompt_text = question
 
-        self._send_prompt(combined, show_in_chat=True)
+        self.input_entry.delete(0, tk.END)
+        search_query = question if use_web and question else None
+        self._send_prompt(prompt_text, show_in_chat=True, web_query=search_query)
 
-    def _build_payload_messages(self):
-        payload_msgs = [{"role": "system", "content": PLAYGROUND_SYSTEM_PROMPT}]
+    def _build_payload_messages(self, web_context=None):
+        profile_prompt = self.active_profile.get("system_prompt", "").strip()
+        payload_msgs = [
+            {
+                "role": "system",
+                "content": f"Aktuelles Systemdatum und -uhrzeit: {now_human()}.",
+            }
+        ]
+        if profile_prompt:
+            payload_msgs.append({"role": "system", "content": profile_prompt})
+        payload_msgs.append({"role": "system", "content": PLAYGROUND_SYSTEM_PROMPT})
         if self.memories:
             mem_block = "Dauerhafte Fakten und Erinnerungen über den Nutzer:\n" + "\n".join(
                 f"- {m}" for m in self.memories
             )
             payload_msgs.append({"role": "system", "content": mem_block})
+        if web_context:
+            payload_msgs.append({"role": "system", "content": web_context})
         payload_msgs.extend(self.history[-self.max_hist:])
         return payload_msgs
 
-    def _send_prompt(self, prompt_text, show_in_chat=True):
-        self.is_generating = True
-        self.btn_send.config(state=tk.DISABLED)
-        self.btn_send_with_code.config(state=tk.DISABLED)
+    def _send_prompt(self, prompt_text, show_in_chat=True, web_query=None):
+        self.stop_event.clear()
+        self._set_generating_ui(True)
         self.pending_actions = None
         self.btn_apply_pg.pack_forget()
 
@@ -1594,49 +1825,100 @@ class NextycheHUD:
         self._refresh_session_list()
         self._update_status()
 
-        self._append_text(f"{self.project}:\n", "ai_label")
-
-        thread = threading.Thread(target=self._stream_response, daemon=True)
+        thread = threading.Thread(
+            target=self._stream_response,
+            args=(web_query,),
+            daemon=True,
+        )
         thread.start()
 
-    def _stream_response(self):
+    def _stream_response(self, web_query=None):
+        web_context = None
+        if web_query and not self.stop_event.is_set():
+            self.root.after(0, self._append_text, f"[Websuche läuft: „{web_query}“ …]\n", "sys_msg")
+            try:
+                results = web_search_ddg(web_query, max_results=self.web_max_results)
+                if results:
+                    lines = [f"Aktuelle Websuche-Ergebnisse für „{web_query}“ ({now_human()}):"]
+                    for idx, r in enumerate(results, start=1):
+                        lines.append(f"{idx}. {r['title']} ({r['url']})\n   {r['snippet']}")
+                    web_context = "\n".join(lines)
+                    self.root.after(
+                        0,
+                        self._append_text,
+                        f"[Websuche: {len(results)} Treffer in den Kontext geladen]\n\n",
+                        "sys_msg",
+                    )
+                else:
+                    self.root.after(0, self._append_text, "[Websuche: Keine Treffer gefunden]\n\n", "sys_msg")
+            except Exception as e:
+                self.root.after(0, self._append_text, f"[Websuche-Fehler: {e}]\n\n", "sys_msg")
+
+        if self.stop_event.is_set():
+            self.root.after(0, self._finish_generation, False, "", True)
+            return
+
+        self.root.after(0, self._append_text, f"{self.project}:\n", "ai_label")
+
         payload = {
             "model": self.model,
-            "messages": self._build_payload_messages(),
+            "messages": self._build_payload_messages(web_context=web_context),
             "stream": True,
+            "options": {
+                "repeat_penalty": self.repeat_penalty,
+            },
         }
         full_reply = ""
+        aborted = False
         try:
-            with requests.post(self.api_url, json=payload, stream=True, timeout=120) as resp:
-                resp.raise_for_status()
-                for line in resp.iter_lines():
-                    if not line:
-                        continue
-                    chunk = json.loads(line.decode("utf-8"))
-                    token = chunk.get("message", {}).get("content", "")
-                    full_reply += token
-                    self.root.after(0, self._append_text, token, "body")
-                    if chunk.get("done"):
-                        break
-
-            self.history.append({"role": "assistant", "content": full_reply})
-            self._save_current_session()
-            self.root.after(0, self._finish_generation, True, full_reply)
-
-        except requests.exceptions.ConnectionError:
-            self.history.pop()
-            self._save_current_session()
-            self.root.after(0, self._append_text, "\n[Fehler: Ollama läuft nicht auf localhost:11434]", "sys_msg")
-            self.root.after(0, self._finish_generation, False, "")
+            resp = requests.post(self.api_url, json=payload, stream=True, timeout=120)
+            self.active_response = resp
+            resp.raise_for_status()
+            for line in resp.iter_lines():
+                if self.stop_event.is_set():
+                    aborted = True
+                    break
+                if not line:
+                    continue
+                chunk = json.loads(line.decode("utf-8"))
+                token = chunk.get("message", {}).get("content", "")
+                full_reply += token
+                self.root.after(0, self._append_text, token, "body")
+                if chunk.get("done"):
+                    break
+            resp.close()
         except Exception as e:
-            self.history.pop()
-            self._save_current_session()
-            self.root.after(0, self._append_text, f"\n[Fehler: {e}]", "sys_msg")
-            self.root.after(0, self._finish_generation, False, "")
+            if self.stop_event.is_set():
+                aborted = True
+            else:
+                if isinstance(e, requests.exceptions.ConnectionError):
+                    err_msg = "\n[Fehler: Ollama läuft nicht auf localhost:11434]"
+                else:
+                    err_msg = f"\n[Fehler: {e}]"
+                if self.history and self.history[-1].get("role") == "user":
+                    self.history.pop()
+                self._save_current_session()
+                self.root.after(0, self._append_text, err_msg, "sys_msg")
+                self.root.after(0, self._finish_generation, False, "", False)
+                return
+        finally:
+            self.active_response = None
 
-    def _finish_generation(self, success, full_reply):
+        if aborted:
+            partial = (full_reply.rstrip() + "\n[abgebrochen]") if full_reply.strip() else "[abgebrochen]"
+            self.history.append({"role": "assistant", "content": partial})
+            self._save_current_session()
+            self.root.after(0, self._append_text, "\n[abgebrochen]", "sys_msg")
+            self.root.after(0, self._finish_generation, False, full_reply, True)
+            return
+
+        self.history.append({"role": "assistant", "content": full_reply})
+        self._save_current_session()
+        self.root.after(0, self._finish_generation, True, full_reply, False)
+
+    def _finish_generation(self, success, full_reply, aborted=False):
         self._append_text("\n\n", "body")
-        if success and full_reply:
+        if success and full_reply and not aborted:
             actions = parse_playground_actions(full_reply)
             has_pg_ops = bool(actions["mkdirs"] or actions["files"])
 
@@ -1645,7 +1927,7 @@ class NextycheHUD:
                     self._execute_playground_actions(actions)
                 else:
                     self.pending_actions = actions
-                    self.btn_apply_pg.pack(side=tk.LEFT, padx=(0, 6), before=self.btn_copy_chat)
+                    self.btn_apply_pg.pack(side=tk.LEFT, padx=(0, 6))
                     self._append_text(
                         f"System: {len(actions['mkdirs'])} Ordner & {len(actions['files'])} Datei(en) vorbereitet – klicke oben auf 'Änderungen anwenden'.\n\n",
                         "sys_msg",
@@ -1655,9 +1937,7 @@ class NextycheHUD:
                 if extracted_code:
                     self.set_code_panel(extracted_code, lang)
 
-        self.is_generating = False
-        self.btn_send.config(state=tk.NORMAL)
-        self.btn_send_with_code.config(state=tk.NORMAL)
+        self._set_generating_ui(False)
         self._refresh_session_list()
         self._update_status()
         self.input_entry.focus_set()
