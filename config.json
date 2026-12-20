@@ -1,17 +1,37 @@
 {
   "brand": "nextfield",
   "project": "nextyche",
-  "version": "0.7.0",
+  "version": "0.8.1",
   "logo_file": "Logo_N.png",
   "model": "nextyche",
   "api_url": "http://localhost:11434/api/chat",
   "stream": true,
+  "repeat_penalty": 1.15,
+  "web_search_max_results": 4,
   "memory_file": "memory.json",
   "history_file": "history.json",
   "sessions_dir": "sessions",
+  "profiles_dir": "profiles",
   "workspace_dir": "workspace",
   "playground_dir": "playground",
-  "playground_auto_apply": true,
+  "playground_auto_apply": false,
   "max_history_messages": 30,
-  "max_file_chars": 12000
+  "max_file_chars": 12000,
+  "profiles": [
+    {
+      "id": "default",
+      "name": "Standard",
+      "system_prompt": "Antworte ausnahmslos auf Deutsch. Verwende niemals chinesische Zeichen oder andere Sprachen. Antworte präzise und direkt. Wiederhole keinen Code ohne Grund und gib Beispiele nur, wenn danach gefragt wird."
+    },
+    {
+      "id": "coding",
+      "name": "Coding",
+      "system_prompt": "Du bist ein erfahrener Softwareentwickler. Antworte ausnahmslos auf Deutsch. Verwende niemals chinesische Zeichen oder andere Sprachen. Liefere lauffähigen Code ohne unnötige Fülltexte und vermeide Wiederholungen."
+    },
+    {
+      "id": "research",
+      "name": "Recherche",
+      "system_prompt": "Du bist ein sachlicher Recherche-Assistent. Antworte ausnahmslos auf Deutsch. Verwende niemals chinesische Zeichen oder andere Sprachen. Fasse Informationen strukturiert und kurz zusammen. Wenn Websuche-Ergebnisse im Kontext stehen, nutze primär diese und erfinde keine fehlenden Fakten."
+    }
+  ]
 }

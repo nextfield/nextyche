@@ -55,25 +55,25 @@ DEFAULT_PROFILES = [
         "id": "default",
         "name": "Standard",
         "system_prompt": (
-            "Antworte präzise, direkt und auf Deutsch. Wiederhole keinen Code ohne Grund "
-            "und gib Beispiele nur, wenn danach gefragt wird."
+            "Antworte ausnahmslos auf Deutsch. Verwende niemals chinesische Zeichen oder andere Sprachen. "
+            "Antworte präzise und direkt. Wiederhole keinen Code ohne Grund und gib Beispiele nur, wenn danach gefragt wird."
         ),
     },
     {
         "id": "coding",
         "name": "Coding",
         "system_prompt": (
-            "Du bist ein erfahrener Softwareentwickler. Antworte kompakt auf Deutsch, "
-            "liefere lauffähigen Code ohne unnötige Fülltexte und vermeide Wiederholungen."
+            "Du bist ein erfahrener Softwareentwickler. Antworte ausnahmslos auf Deutsch. "
+            "Verwende niemals chinesische Zeichen oder andere Sprachen. Liefere lauffähigen Code ohne unnötige Fülltexte und vermeide Wiederholungen."
         ),
     },
     {
         "id": "research",
         "name": "Recherche",
         "system_prompt": (
-            "Du bist ein sachlicher Recherche-Assistent. Fasse Informationen strukturiert "
-            "und kurz auf Deutsch zusammen. Wenn Websuche-Ergebnisse im Kontext stehen, nutze "
-            "primär diese und erfinde keine fehlenden Fakten."
+            "Du bist ein sachlicher Recherche-Assistent. Antworte ausnahmslos auf Deutsch. "
+            "Verwende niemals chinesische Zeichen oder andere Sprachen. Fasse Informationen strukturiert und kurz zusammen. "
+            "Wenn Websuche-Ergebnisse im Kontext stehen, nutze primär diese und erfinde keine fehlenden Fakten."
         ),
     },
 ]
@@ -269,7 +269,7 @@ class NextycheHUD:
         self.cfg = load_json("config.json", {})
         self.brand = self.cfg.get("brand", "nextfield")
         self.project = self.cfg.get("project", "nextyche")
-        self.version = self.cfg.get("version", "0.8.0")
+        self.version = self.cfg.get("version", "0.8.1")
         self.logo_file = self.cfg.get("logo_file", "Logo_N.png")
         self.api_url = self.cfg.get("api_url", "http://localhost:11434/api/chat")
         self.model = self.cfg.get("model", "nextyche")
@@ -282,7 +282,7 @@ class NextycheHUD:
         self.profiles_dir = self.cfg.get("profiles_dir", "profiles")
         self.workspace_dir = self.cfg.get("workspace_dir", "workspace")
         self.playground_dir = self.cfg.get("playground_dir", "playground")
-        self.playground_auto = bool(self.cfg.get("playground_auto_apply", True))
+        self.playground_auto = bool(self.cfg.get("playground_auto_apply", False))
         self.max_hist = self.cfg.get("max_history_messages", 30)
         self.max_file_chars = self.cfg.get("max_file_chars", 12000)
 
@@ -1797,7 +1797,8 @@ class NextycheHUD:
         ]
         if profile_prompt:
             payload_msgs.append({"role": "system", "content": profile_prompt})
-        payload_msgs.append({"role": "system", "content": PLAYGROUND_SYSTEM_PROMPT})
+        if self.active_profile.get("id") == "coding":
+            payload_msgs.append({"role": "system", "content": PLAYGROUND_SYSTEM_PROMPT})
         if self.memories:
             mem_block = "Dauerhafte Fakten und Erinnerungen über den Nutzer:\n" + "\n".join(
                 f"- {m}" for m in self.memories
